@@ -79,7 +79,7 @@ class Hub:
                 self.router_pause_until = time.time() + min(300, 5 * 2 ** (self.router_failures - 1))
                 self.store.set_cfg("router_error", f"{type(err).__name__}: {str(err)[:200]}")
                 log(f"router round failed ({self.router_failures}x):", type(err).__name__, str(err)[:120])
-                if not isinstance(err, router.UnusableAnswer):
+                if not isinstance(err, (router.UnusableAnswer, router.ModelUnavailable)):
                     traceback.print_exc()
         for step in (lambda: launchers.reconcile(self.store, self.launcher), self.post_slack if self.slack else None):
             if step is None:
@@ -106,7 +106,7 @@ class Hub:
                                  "AND COALESCE(next_try,0) <= ? ORDER BY id LIMIT 10", (now,)):
             target = thread_target(m["thread"])
             try:
-                ts = self.slack.post(target[0], m["text"], target[1]) if target else None
+                ts = self.slack.post(target[0], slack_escape(m["text"]), target[1]) if target else None
                 self.store.x("UPDATE outbox SET posted=?, error=NULL WHERE id=?",
                              (json.dumps({"slack": ts or "skip"}), m["id"]))
             except Exception as err:  # noqa: BLE001
@@ -156,7 +156,7 @@ class Hub:
             status = "done" if state == "ready" else state
         self.store.save_task(tid, state=state, summary=summary, attention=attention or None,
                              step=int(body.get("step") or t["step"]), status=status)
-        self.store.log_step(tid, f"worker:{tid}", f"step {body.get('step')}: {state}", (body.get("note") or "")[:300])
+        self.store.log_step(tid, f"worker:{tid}", f"step {body.get('step')}: {state}", _s(body.get("note"))[:300])
         changed = state != t["state"] or attention != (t["attention"] or "")
         if changed and channels.worth_notifying(state, attention):
             # A report for the Router to relay (only it talks to people).
@@ -174,6 +174,12 @@ class Hub:
 
 
 HUB = None
+
+
+def slack_escape(text):
+    """Slack control sequences (<!channel>, <!here>, <@U..>, <http://..|label>) only work through < and >.
+    Our messages are plain text, so escape them: model text cannot ping everyone or disguise a link."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _s(v):

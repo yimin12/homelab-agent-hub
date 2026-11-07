@@ -26,7 +26,11 @@ MAX_ATTEMPTS = 5  # a batch that keeps failing is given up (events marked failed
 
 
 class UnusableAnswer(RuntimeError):
-    """The model's answer could not be applied; the batch went back to the queue."""
+    """The model answered, but the answer could not be applied; counts against the batch's events."""
+
+
+class ModelUnavailable(RuntimeError):
+    """The model call failed (timeout, overload, 5xx): not the events' fault, so it is not counted."""
 
 
 def _int(v):
@@ -111,21 +115,28 @@ def round_(store, llm=call):
     store.route_subscriptions()
     maxb = store.cfg("max_batch", 10)
     bid = int(time.time() * 1000)
+    q = "SELECT * FROM events WHERE status='pending' AND kind IN ('user','report','escalation','followup') ORDER BY id LIMIT ?"
     with store.tx():
-        evs = store.rows("SELECT * FROM events WHERE status='pending' AND kind IN ('user','report','escalation','followup') "
-                         "ORDER BY id LIMIT ?", (maxb,))
+        evs = store.rows(q, (maxb,))
+        if evs and (evs[0].get("attempts") or 0) > 0:
+            # The oldest event already failed a round: retry it alone, so one poison message cannot take
+            # nine good ones down with it.
+            evs = evs[:1]
         for e in evs:
             store.x("UPDATE events SET status='processing', batch_id=? WHERE id=?", (bid, e["id"]))
     if not evs:
         return 0
     try:
         return _decide_and_apply(store, llm, evs, bid)
-    except FatalLLMError:
-        release(store, bid)  # login/quota: not the batch's fault, do not count it
+    except (FatalLLMError, ModelUnavailable):
+        release(store, bid)  # login/quota/overload: not the batch's fault, do not count it
+        raise
+    except Exception:
+        # A bug or an unusable answer: count it, so a poison event is given up after MAX_ATTEMPTS.
+        release(store, bid, failed=True)
         raise
     except BaseException:
-        # A bug, an unusable answer, or shutdown: the batch must not stay claimed.
-        release(store, bid, failed=True)
+        release(store, bid)  # shutdown: the batch must not stay claimed
         raise
 
 
@@ -133,9 +144,12 @@ def release(store, bid=None, failed=False):
     """Put claimed events back to pending: one batch, or (hub startup) every batch a dead hub left behind.
     failed=True counts the attempt; an event that failed MAX_ATTEMPTS rounds is marked failed (visible in
     the event log) so one poison message cannot stall the Router forever."""
-    if bid is None:
-        return store.x("UPDATE events SET status='pending', batch_id=NULL WHERE status='processing'").rowcount
     with store.tx():
+        if bid is None:  # hub startup: the previous hub died mid-round, maybe because of this batch
+            store.x("UPDATE events SET attempts=COALESCE(attempts,0)+1 WHERE status='processing'")
+            store.x("UPDATE events SET status='failed', handled_ts=?, note='router gave up' "
+                    "WHERE status='processing' AND attempts>=?", (time.time(), MAX_ATTEMPTS))
+            return store.x("UPDATE events SET status='pending', batch_id=NULL WHERE status='processing'").rowcount
         if failed:
             store.x("UPDATE events SET attempts=COALESCE(attempts,0)+1 WHERE batch_id=? AND status='processing'", (bid,))
             store.x("UPDATE events SET status='failed', handled_ts=?, note='router gave up' "
@@ -149,7 +163,9 @@ def _decide_and_apply(store, llm, evs, bid):
     r = llm(build_prompt(evs, tasks), role="router", system=SYSTEM)
     store.x("INSERT INTO router_runs(ts,n_events,latency,tokens,cost,ok) VALUES(?,?,?,?,?,?)",
             (time.time(), len(evs), r["latency"], r["tokens"], r["cost"], int(r["ok"])))
-    by_id = _decisions(extract_json(r["text"])) if r["ok"] else None
+    if not r["ok"]:
+        raise ModelUnavailable(r.get("err") or "model call failed")
+    by_id = _decisions(extract_json(r["text"]))
     if not by_id or not set(by_id) & {e["id"] for e in evs}:
         # Not JSON, or no decision for any event of this batch (wrong ids): try again later.
         raise UnusableAnswer(r.get("err") or "no usable decisions")
