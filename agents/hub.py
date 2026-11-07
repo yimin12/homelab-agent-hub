@@ -134,9 +134,9 @@ class Hub:
         if not t:
             return None
         state = body.get("state") if body.get("state") in STATES else "progress"
-        summary = channels.clean(body.get("summary", ""), limit=400)[:600]
-        attention = (body.get("attention") or "").strip()[:600]
-        if body.get("report"):
+        summary = channels.clean(_s(body.get("summary")), limit=400)[:600]
+        attention = _s(body.get("attention")).strip()[:600]
+        if body.get("report") and isinstance(body["report"], str):
             os.makedirs(REPORTS, exist_ok=True)
             with open(os.path.join(REPORTS, f"{tid}.md"), "w", encoding="utf8") as f:
                 f.write(body["report"][:200_000])
@@ -163,6 +163,15 @@ class Hub:
 
 
 HUB = None
+
+
+def _s(v):
+    return v if isinstance(v, str) else ""
+
+
+def _id(s):
+    """A path segment that is a task id (ASCII digits only: '²'.isdigit() is True but int() fails)."""
+    return int(s) if s.isascii() and s.isdigit() and len(s) < 12 else None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -227,7 +236,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(400, {"error": "empty"})
             eid = s.post_event("dashboard", f"dashboard:{user}", "user", text)
             return self.send(200, {"ok": True, "event": eid})
-        if method == "POST" and len(p) == 3 and p[0] == "tasks" and p[2] == "messages" and p[1].isdigit():
+        if method == "POST" and len(p) == 3 and p[0] == "tasks" and p[2] == "messages" and _id(p[1]) is not None:
             text = (self.body().get("text") or "").strip()[:8000]
             if not text or not s.one("SELECT id FROM tasks WHERE id=?", (int(p[1]),)):
                 return self.send(400, {"error": "bad request"})
@@ -239,14 +248,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, HUB.snapshot())
         if p == ["tasks"]:
             return self.send(200, HUB.snapshot()["tasks"])
-        if len(p) == 2 and p[0] == "tasks" and p[1].isdigit():
+        if len(p) == 2 and p[0] == "tasks" and _id(p[1]) is not None:
             t = s.one("SELECT * FROM tasks WHERE id=?", (int(p[1]),))
             if not t:
                 return self.send(404, {"error": "not found"})
             t["steps"] = s.rows("SELECT ts,actor,step,note FROM steplog WHERE task_id=? ORDER BY id DESC LIMIT 50", (t["id"],))
             t["has_report"] = os.path.exists(os.path.join(REPORTS, f"{t['id']}.md"))
             return self.send(200, t)
-        if len(p) == 3 and p[0] == "tasks" and p[2] == "report" and p[1].isdigit():
+        if len(p) == 3 and p[0] == "tasks" and p[2] == "report" and _id(p[1]) is not None:
             f = os.path.join(REPORTS, f"{int(p[1])}.md")
             if not os.path.exists(f):
                 return self.send(404, {"error": "no report"})
@@ -290,7 +299,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p in (["overview"], ["escalations"]):
             if not self._tok("X-Watchdog-Token", WATCHDOG_TOKEN):
                 return self.send(401, {"error": "unauthorized"})
-        elif len(p) >= 2 and p[0] == "tasks" and p[1].isdigit() and len(p[1]) < 12:
+        elif len(p) >= 2 and p[0] == "tasks" and _id(p[1]) is not None:
             if not (WORKER_SECRET and self._tok("X-Worker-Token", task_token(WORKER_SECRET, int(p[1])))):
                 return self.send(401, {"error": "unauthorized"})
         else:
@@ -309,7 +318,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             s.post_event(f"task:{tid}", "watchdog", "escalation",
                          f"watchdog: task {tid} looks {b.get('verdict')}: {(b.get('reason') or '')[:300]}")
             return self.send(200, {"ok": True})
-        if len(p) >= 2 and p[0] == "tasks" and p[1].isdigit():
+        if len(p) >= 2 and p[0] == "tasks" and _id(p[1]) is not None:
             tid = int(p[1])
             t = s.one("SELECT id,title,spec,model,status,state FROM tasks WHERE id=?", (tid,))
             if not t:

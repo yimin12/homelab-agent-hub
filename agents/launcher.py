@@ -216,6 +216,10 @@ def reconcile(store, launcher):
             store.log_step(t["id"], "hub", f"start-failed ({n})", str(err)[:300])
             if n >= START_ATTEMPTS:
                 START_BACKOFF.pop(t["id"], None)
+                try:  # the Job may exist without its token Secret: do not leave its pod waiting for hours
+                    launcher.stop(job_name(t["id"]))
+                except Exception:  # noqa: BLE001
+                    pass
                 msg = f"worker could not be started: {str(err)[:200]}"
                 store.save_task(t["id"], status="failed", state="failed", attention=msg)
                 store.post_event(f"task:{t['id']}", "hub", "report", f"task {t['id']} failed: {msg}")

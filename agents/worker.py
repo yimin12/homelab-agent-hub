@@ -94,9 +94,14 @@ def parse(text):
             break
     if not last:
         return {"state": "progress", "summary": (text or "")[-600:], "attention": ""}
-    if last["state"] not in ("progress", "waiting", "ready", "blocked", "failed", "dropped"):
-        last["state"] = "progress"
-    return last
+    state = last.get("state") if last.get("state") in ("progress", "waiting", "ready", "blocked", "failed", "dropped") \
+        else "progress"
+    # Model output: force the types, so {"summary": {...}} cannot crash the checkpoint.
+    return {"state": state, "summary": _text(last.get("summary")), "attention": _text(last.get("attention"))}
+
+
+def _text(v):
+    return v if isinstance(v, str) else ("" if v is None else json.dumps(v, ensure_ascii=False))
 
 
 def main():
