@@ -729,6 +729,16 @@ class ReviewNotes2(unittest.TestCase):
         self.assertEqual(speculative.sh(["python3", "-c", "import os;print(os.environ.get('PYTHONDONTWRITEBYTECODE'))"],
                                         repo)[1].strip(), "1")
 
+    def test_large_file_small_change_is_small(self):
+        big = "".join(f"line {i}\n" for i in range(400))  # ~4 KB, more than sh() keeps
+        work, repo, base = make_repo({"big.py": big, "tests/__init__.py": ""})
+        with open(os.path.join(repo, "big.py"), "w") as f:
+            f.write(big.replace("line 7\n", "line seven\n"))
+        changes, originals, probs = speculative.build_changes(repo, speculative.changed(repo, base), base)
+        self.assertEqual(originals["big.py"], big)
+        self.assertEqual(probs, [])
+        self.assertEqual(github.line_delta(originals["big.py"], changes[0]["content"]), 2)
+
     def test_delete_must_name_a_base_file(self):
         self.assertIn("deleted but not in the base branch",
                       " ".join(github.check_changes([{"path": "ghost.py", "deleted": True}], {"ghost.py": None})))

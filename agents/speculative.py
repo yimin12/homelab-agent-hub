@@ -52,6 +52,21 @@ def sh(cmd, cwd, timeout=TEST_TIMEOUT):
         return 124, "timeout"
 
 
+def show(repo, rev, path):
+    """Full content of path at rev, or None if it is not there (or not UTF-8 text)."""
+    try:
+        p = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=repo, capture_output=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None
+    if p.returncode:
+        return None
+    try:
+        return p.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def git(args, cwd):
     return sh(["git", "-c", "user.name=agents", "-c", "user.email=agents@localhost", *args], cwd, timeout=120)
 
@@ -85,8 +100,10 @@ def changed(repo, base):
 def build_changes(repo, rows, base):
     changes, originals = [], {}
     for st, path in rows:
-        rc, old = sh(["git", "show", f"{base}:{path}"], repo, timeout=30) if st != "A" else (1, "")
-        originals[path] = old if rc == 0 else None
+        # The whole file: sh() keeps only an output tail, which made every file over 3000 characters
+        # look rewritten and tripped the line limit.
+        old = show(repo, base, path) if st != "A" else None
+        originals[path] = old
         if st == "D":
             changes.append({"path": path, "deleted": True})
             continue
