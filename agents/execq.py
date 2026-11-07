@@ -29,12 +29,20 @@ def submit(store, executor, capability, params, task_id=None):
                    (time.time(), executor, capability, json.dumps(params, ensure_ascii=False), task_id)).lastrowid
 
 
+SEEN_EVERY = 30  # seconds; last_seen is rewritten at most this often (every write wakes the dashboard stream)
+
+
 def seen(store, name, capabilities_=None, version=None):
+    caps_json = json.dumps(capabilities_) if isinstance(capabilities_, list) else None
+    ver = (version or None) and str(version)[:40]
+    row = store.one("SELECT last_seen, version, capabilities FROM executors WHERE name=?", (name,))
+    if (row and row["last_seen"] and time.time() - row["last_seen"] < SEEN_EVERY
+            and (ver is None or ver == row["version"]) and (caps_json is None or caps_json == row["capabilities"])):
+        return
     store.x("INSERT INTO executors(name,last_seen,version,capabilities) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE "
             "SET last_seen=excluded.last_seen, version=COALESCE(excluded.version, version), "
             "capabilities=COALESCE(excluded.capabilities, capabilities)",
-            (name, time.time(), (version or None) and str(version)[:40],
-             json.dumps(capabilities_) if isinstance(capabilities_, list) else None))
+            (name, time.time(), ver, caps_json))
 
 
 def reap(store, now=None):

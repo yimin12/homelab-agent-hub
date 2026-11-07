@@ -208,6 +208,9 @@ def note_writer_argv(add_dirs):
     return argv
 
 
+VIDEO_EXT = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".flv", ".ts", ".mp3", ".m4a", ".wav"}
+
+
 def transcribe(p, ctx, max_hours=8, wait=60):
     """The convert-vedio skill's loop, unattended: status -> services/import/retry/wait/write_notes until
     done. Notes are written by local Claude runs (no Bash, no web), one per video, as the skill does."""
@@ -220,6 +223,10 @@ def transcribe(p, ctx, max_hours=8, wait=60):
         src = p["path"]
         if not any(inside(root, src) for root in VIDEO_ROOTS) or not os.path.exists(src):
             raise CapError("path must exist under the home folder or /Volumes")
+        if any(part.startswith(".") for part in os.path.realpath(src).split(os.sep) if part):
+            raise CapError("hidden folders are not video folders")
+        if os.path.isfile(src) and os.path.splitext(src)[1].lower() not in VIDEO_EXT:
+            raise CapError(f"not a video file (allowed: {', '.join(sorted(VIDEO_EXT))})")
     env = _vc_env()
     dirs = [d for d in (env.get("VC_OUTPUT_DIR"), env.get("VC_DATA_DIR"), os.path.dirname(VC_SCRIPT) + "/..") if d]
     end = time.time() + max_hours * 3600

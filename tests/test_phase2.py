@@ -154,6 +154,16 @@ class ExecQueue(unittest.TestCase):
             with self.assertRaises(execq.Conflict):
                 execq.finish(s, a, lease, True, 0, {})
 
+    def test_seen_is_throttled_but_tracks_changes(self):
+        s = store()
+        execq.seen(s, "mac", ["a"], "1")
+        v = s.version
+        execq.seen(s, "mac", ["a"], "1")
+        execq.seen(s, "mac")
+        self.assertEqual(s.version, v)  # nothing new: no write, the dashboard stream stays quiet
+        execq.seen(s, "mac", ["a", "b"], "1")
+        self.assertEqual(execq.status(s)["executors"][0]["capabilities"], ["a", "b"])
+
     def test_capability_filter_and_status(self):
         s = store()
         execq.submit(s, "mac", "transcribe", {"url": "https://youtu.be/x"})
