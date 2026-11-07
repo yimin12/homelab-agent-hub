@@ -65,8 +65,10 @@ def _transcribe(p):
 
 
 def _obsidian_read(p):
+    raw = p.get("path", "")
     out = {"vault": _str(p.get("vault"), "vault", maxlen=80, pattern=r"[^/\\.][^/\\]*"),
-           "path": rel_path(p.get("path"))}
+           # "" (or ".", "/") = the vault's top folder; a folder path returns its listing
+           "path": "" if raw in ("", ".", "/") else rel_path(str(raw).rstrip("/") if isinstance(raw, str) else raw)}
     if "max_bytes" in p:
         out["max_bytes"] = _int(p["max_bytes"], "max_bytes", 1, MAX_TEXT)
     return out
@@ -104,7 +106,7 @@ def _file_report(p):
 
 SPECS = {
     "transcribe": (_transcribe, "video (YouTube https url, or an absolute local path on the Mac) -> Chinese study notes"),
-    "obsidian_read": (_obsidian_read, "read a file from an Obsidian vault (vault name + relative path)"),
+    "obsidian_read": (_obsidian_read, "read a file from an Obsidian vault, or list a folder (path \"\" = the vault's top folder)"),
     "obsidian_write": (_obsidian_write, "write a .md/.txt/.canvas/.json file under the vault's Agents/ folder"),
     "claude_task": (_claude_task, "run Claude Code on the Mac in a fresh workdir (no Bash); returns summary + REPORT.md"),
     "file_report": (_file_report, "render markdown to PDF and file it in 研究报告 (TrueNAS) as 'NN title.pdf'"),

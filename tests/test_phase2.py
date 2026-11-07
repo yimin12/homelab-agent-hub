@@ -291,6 +291,16 @@ class MacPaths(unittest.TestCase):
         with self.assertRaises(mac_caps.CapError):
             mac_caps.obsidian_read({"vault": "Nope", "path": "a.md"}, self.ctx)
 
+    def test_list_folders(self):
+        for path in ("", ".", "/"):
+            p = caps_spec.validate("obsidian_read", {"vault": "Notes", "path": path})
+            r = mac_caps.obsidian_read(p, self.ctx)
+            self.assertEqual([e["name"] for e in r["entries"]], ["topic/"])  # .obsidian hidden
+        r = mac_caps.obsidian_read(caps_spec.validate("obsidian_read", {"vault": "Notes", "path": "topic/"}), self.ctx)
+        self.assertEqual([e["name"] for e in r["entries"]], ["a.md"])  # the link out of the vault is not listed
+        with self.assertRaises(caps_spec.ParamError):
+            caps_spec.validate("obsidian_read", {"vault": "Notes", "path": "./.."})
+
     def test_symlinks_cannot_leave(self):
         with open(os.path.join(self.outside, "s.md"), "w") as f:
             f.write("secret")

@@ -101,8 +101,23 @@ def vault_path(vault, rel, write=False):
 
 # --- obsidian -----------------------------------------------------------------------------------------
 
+LIST_MAX = 1000
+
+
 def obsidian_read(p, ctx):
-    full = vault_path(p["vault"], p["path"])
+    full = vault_path(p["vault"], p["path"]) if p["path"] else vault_dir(p["vault"])
+    if os.path.isdir(full):
+        names = sorted(n for n in os.listdir(full) if not n.startswith("."))
+        entries = []
+        for n in names[:LIST_MAX]:
+            e = os.path.join(full, n)
+            if os.path.islink(e) and not inside(vault_dir(p["vault"]), e):
+                continue  # links out of the vault are not shown
+            entries.append({"name": n + ("/" if os.path.isdir(e) else ""),
+                            "bytes": os.path.getsize(e) if os.path.isfile(e) else None})
+        where = f"{p['vault']}/{p['path']}".rstrip("/")
+        return {"summary": f"listed {where}: {len(names)} entries", "entries": entries,
+                "truncated": len(names) > LIST_MAX, "paths": [full]}
     if not os.path.isfile(full):
         raise CapError(f"{p['path']} does not exist in {p['vault']}")
     limit = p.get("max_bytes", 200_000)
