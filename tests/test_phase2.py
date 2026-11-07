@@ -635,3 +635,36 @@ class ReviewNotes(unittest.TestCase):
         body = h.gh.prs[0][3]
         self.assertIn("```text\nFAILED ''' </details>\n```", body)
         self.assertEqual(body.count("</details>"), 2)  # ours, plus the escaped-in-code one inside the fence
+
+
+class ReviewNotes2(unittest.TestCase):
+    def test_bytecode_is_not_a_change(self):
+        work, repo, base = make_repo(BUGGY)
+        with open(os.path.join(repo, ".git", "info", "exclude"), "a") as f:
+            f.write("\n__pycache__/\n*.pyc\n")  # what speculative.run adds after git init
+        os.makedirs(os.path.join(repo, "__pycache__"))
+        with open(os.path.join(repo, "__pycache__", "calc.cpython-313.pyc"), "wb") as f:
+            f.write(b"\x00\xff")
+        speculative.sh(TEST_CMD, repo)
+        self.assertEqual(speculative.changed(repo, base), [])
+        self.assertEqual(speculative.sh(["python3", "-c", "import os;print(os.environ.get('PYTHONDONTWRITEBYTECODE'))"],
+                                        repo)[1].strip(), "1")
+
+    def test_delete_must_name_a_base_file(self):
+        self.assertIn("deleted but not in the base branch",
+                      " ".join(github.check_changes([{"path": "ghost.py", "deleted": True}], {"ghost.py": None})))
+        self.assertEqual(github.check_changes([{"path": "old.py", "deleted": True}], {"old.py": "x\n"}), [])
+
+    def test_issue_intake_is_atomic(self):
+        s = store()
+        gh = FakeGitHub({"homelab-agents": []})
+        github.poll(s, gh, "on")
+        gh.issues["homelab-agents"] = [issue(1)]
+        real = github.issue_spec
+        github.issue_spec = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            with self.assertRaises(RuntimeError):
+                github.poll(s, gh, "on")
+        finally:
+            github.issue_spec = real
+        self.assertEqual(github.poll(s, gh, "on"), 1)  # not lost: the seen-mark was rolled back too

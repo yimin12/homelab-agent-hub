@@ -43,9 +43,10 @@ ready = test added and fix done; progress = still working; dropped = not reprodu
 
 def sh(cmd, cwd, timeout=TEST_TIMEOUT):
     """Run a fixed command (the repo's test command from the hub's own table, or git). -> (rc, tail)."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")  # no .pyc files showing up as "changes"
     try:
         p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
         return p.returncode, (p.stdout + p.stderr)[-3000:]
     except subprocess.TimeoutExpired:
         return 124, "timeout"
@@ -141,6 +142,8 @@ def run(task, hub, checkpoint):
         checkpoint(1, {"state": "dropped", "summary": f"could not fetch the repo: {type(err).__name__}"}, "fetch")
         return 0
     git(["init", "-q"], repo)
+    with open(os.path.join(repo, ".git", "info", "exclude"), "a", encoding="utf-8") as f:
+        f.write("\n__pycache__/\n*.pyc\n.pytest_cache/\nnode_modules/\n")  # build litter is never a change
     git(["add", "-A"], repo)
     git(["commit", "-q", "-m", "baseline"], repo)
     base = sh(["git", "rev-parse", "HEAD"], repo, timeout=30)[1].strip()

@@ -111,6 +111,8 @@ def check_changes(changes, originals):
         if c.get("mode", "100644") not in ("100644", "100755"):
             probs.append(f"{p}: unsupported mode")
         if c.get("deleted"):
+            if originals and originals.get(p) is None:  # base files known: a delete must name one of them
+                probs.append(f"{p}: deleted but not in the base branch")
             total += len((originals.get(p) or "").splitlines())
             continue
         content = c.get("content")
@@ -224,26 +226,35 @@ def poll(store, client, mode="observe", now=None):
             continue
         for issue in sorted(issues, key=lambda i: int(i.get("number") or 0)):
             num = int(issue.get("number") or 0)
-            if num <= baseline or not store.first_seen(f"gh:{repo}#{num}"):
+            if num <= baseline:
                 continue
-            take, why = gate(issue, baseline)
-            note = {"repo": repo, "number": num, "title": str(issue.get("title", ""))[:200],
-                    "url": issue.get("html_url"), "decision": why, "mode": mode, "ts": now or time.time()}
-            if take and mode == "on":
-                tid = store.x("INSERT INTO tasks(ts,title,spec,model,status,kind,meta,updated) VALUES(?,?,?,?,?,?,?,?)",
-                              (time.time(), f"[spec] {repo}#{num} {note['title'][:80]}", issue_spec(repo, issue),
-                               "sonnet", "queued", "speculative",
-                               json.dumps({"repo": repo, "issue": num, "issue_url": issue.get("html_url"),
-                                           "test": REPOS[repo]}), time.time())).lastrowid
-                store.log_step(tid, "github", "speculative", f"{repo}#{num}")
-                note["task_id"] = tid
-                taken += 1
-            elif take:
-                note["decision"] = "would take (observe mode)"
-            log_issue(store, note)
+            with store.tx():  # the seen-mark and the task commit together, or neither does
+                if store.first_seen(f"gh:{repo}#{num}"):
+                    taken += _take(store, repo, issue, num, baseline, mode, now)
         if top > baseline:
             store.set_cfg(base_key, max(top, baseline))
     return taken
+
+
+def _take(store, repo, issue, num, baseline, mode, now=None):
+    """One new issue: record the gate decision; in mode on also start a speculative task. -> 1 if started."""
+    take, why = gate(issue, baseline)
+    note = {"repo": repo, "number": num, "title": str(issue.get("title", ""))[:200],
+            "url": issue.get("html_url"), "decision": why, "mode": mode, "ts": now or time.time()}
+    started = 0
+    if take and mode == "on":
+        tid = store.x("INSERT INTO tasks(ts,title,spec,model,status,kind,meta,updated) VALUES(?,?,?,?,?,?,?,?)",
+                      (time.time(), f"[spec] {repo}#{num} {note['title'][:80]}", issue_spec(repo, issue),
+                       "sonnet", "queued", "speculative",
+                       json.dumps({"repo": repo, "issue": num, "issue_url": issue.get("html_url"),
+                                   "test": REPOS[repo]}), time.time())).lastrowid
+        store.log_step(tid, "github", "speculative", f"{repo}#{num}")
+        note["task_id"] = tid
+        started = 1
+    elif take:
+        note["decision"] = "would take (observe mode)"
+    log_issue(store, note)
+    return started
 
 
 def log_issue(store, note):
