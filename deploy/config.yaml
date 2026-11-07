@@ -6,4 +6,4 @@ data:
   # Slack user ids (comma-separated, e.g. "U012ABCDEF,U034GHIJKL") allowed to talk to the agents. Others
   # get one "not authorised" reply a day and are logged. Empty = every member of the workspace (the hub
   # logs a warning). Users of other workspaces (Slack Connect) are always ignored.
-  SLACK_ALLOWED_USERS: ""
+  SLACK_ALLOWED_USERS: "U0EXAMPLE3C"
