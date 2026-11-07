@@ -10,9 +10,9 @@ data:
   # D6 speculative execution: off | observe (record which new issues would be taken, dashboard only) |
   # on (each new issue by the owner/a collaborator becomes a speculative task; a proven small fix
   # becomes a DRAFT PR). Needs Secret agents/github (homelab scripts/save_agents_github.py).
-  SPECULATIVE_MODE: "on"
-  # homelab-agents and homelab-k3s moved to Forgejo (GitHub is only a main mirror there), so draft PRs
-  # on GitHub could not be merged; they stay out until the hub can talk to Forgejo.
+  SPECULATIVE_MODE: "observe"
+  # All four repos are Forgejo-primary since 2026-11-07; GitHub is a push mirror that prunes every
+  # branch except main, so draft PRs on GitHub cannot survive. Observe only until the hub talks to Forgejo.
   SPECULATIVE_REPOS: "homelab-dashboard,star-monitor"
   # Where draft PRs are announced (the #agents channel id).
   SLACK_NOTIFY_CHANNEL: "C0EXAMPLE1A"
