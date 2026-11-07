@@ -10,7 +10,7 @@ import json
 import time
 
 from . import channels, gate
-from .llm import call, extract_json
+from .llm import FatalLLMError, call, extract_json
 from .safety import untrusted
 
 SYSTEM = (
@@ -22,6 +22,40 @@ SYSTEM = (
 
 # Events whose text did not come straight from a person in the conversation (D11).
 UNTRUSTED_KINDS = ("report", "escalation")
+MAX_ATTEMPTS = 5  # a batch that keeps failing is given up (events marked failed) instead of looping
+
+
+class UnusableAnswer(RuntimeError):
+    """The model's answer could not be applied; the batch went back to the queue."""
+
+
+def _int(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _str(v):
+    return v if isinstance(v, str) else ""
+
+
+def _decisions(dec):
+    """Model output -> {event id: clean decision}. Anything malformed is dropped (that event is ignored),
+    so injected or sloppy output cannot crash the round."""
+    if isinstance(dec, dict):
+        dec = [dec]
+    if not isinstance(dec, list):
+        return None
+    out = {}
+    for d in dec:
+        if not isinstance(d, dict) or _int(d.get("id")) is None:
+            continue
+        act = d.get("action") if d.get("action") in ("dispatch", "forward", "reply", "ignore") else "ignore"
+        out[_int(d["id"])] = {"action": act, "title": _str(d.get("title"))[:120], "spec": _str(d.get("spec")),
+                              "model": d.get("model") if d.get("model") in ("sonnet", "opus") else "sonnet",
+                              "task_id": _int(d.get("task_id")), "reply": _str(d.get("reply"))}
+    return out
 
 
 def _event_text(e):
@@ -86,18 +120,28 @@ def round_(store, llm=call):
         return 0
     try:
         return _decide_and_apply(store, llm, evs, bid)
+    except FatalLLMError:
+        release(store, bid)  # login/quota: not the batch's fault, do not count it
+        raise
     except BaseException:
-        # Model access failed (FatalLLMError), a bug, or shutdown: the batch must not stay claimed.
-        release(store, bid)
+        # A bug, an unusable answer, or shutdown: the batch must not stay claimed.
+        release(store, bid, failed=True)
         raise
 
 
-def release(store, bid=None):
-    """Put claimed events back to pending: one batch, or (hub startup) every batch a dead hub left behind."""
+def release(store, bid=None, failed=False):
+    """Put claimed events back to pending: one batch, or (hub startup) every batch a dead hub left behind.
+    failed=True counts the attempt; an event that failed MAX_ATTEMPTS rounds is marked failed (visible in
+    the event log) so one poison message cannot stall the Router forever."""
     if bid is None:
         return store.x("UPDATE events SET status='pending', batch_id=NULL WHERE status='processing'").rowcount
-    return store.x("UPDATE events SET status='pending', batch_id=NULL WHERE batch_id=? AND status='processing'",
-                   (bid,)).rowcount
+    with store.tx():
+        if failed:
+            store.x("UPDATE events SET attempts=COALESCE(attempts,0)+1 WHERE batch_id=? AND status='processing'", (bid,))
+            store.x("UPDATE events SET status='failed', handled_ts=?, note='router gave up' "
+                    "WHERE batch_id=? AND status='processing' AND attempts>=?", (time.time(), bid, MAX_ATTEMPTS))
+        return store.x("UPDATE events SET status='pending', batch_id=NULL WHERE batch_id=? AND status='processing'",
+                       (bid,)).rowcount
 
 
 def _decide_and_apply(store, llm, evs, bid):
@@ -105,25 +149,26 @@ def _decide_and_apply(store, llm, evs, bid):
     r = llm(build_prompt(evs, tasks), role="router", system=SYSTEM)
     store.x("INSERT INTO router_runs(ts,n_events,latency,tokens,cost,ok) VALUES(?,?,?,?,?,?)",
             (time.time(), len(evs), r["latency"], r["tokens"], r["cost"], int(r["ok"])))
-    dec = extract_json(r["text"]) if r["ok"] else None
-    if isinstance(dec, dict):
-        dec = [dec]
-    if not isinstance(dec, list):  # unusable answer: put the batch back and try again next round
-        release(store, bid)
-        return 0
-    by_id = {d.get("id"): d for d in dec if isinstance(d, dict)}
+    by_id = _decisions(extract_json(r["text"])) if r["ok"] else None
+    if not by_id or not set(by_id) & {e["id"] for e in evs}:
+        # Not JSON, or no decision for any event of this batch (wrong ids): try again later.
+        raise UnusableAnswer(r.get("err") or "no usable decisions")
     with store.tx():
         for e in evs:
-            d = by_id.get(e["id"], {"action": "ignore"})
-            act = d.get("action", "ignore")
+            d = by_id.get(e["id"], {"action": "ignore", "reply": ""})
+            act = d["action"]
             tid = None
             if act == "dispatch" and e["kind"] == "user":
-                tid = make_task(store, e, d.get("title"), d.get("spec"), d.get("model"))
-            elif act == "forward" and e["kind"] not in UNTRUSTED_KINDS and str(d.get("task_id", "")).isdigit():
-                # Only people's messages are forwarded; a worker report cannot steer another task.
-                store.x("INSERT OR IGNORE INTO deliveries(event_id,task_id,ts) VALUES(?,?,?)",
-                        (e["id"], int(d["task_id"]), time.time()))
-            text = channels.clean(d.get("reply", ""))
+                tid = make_task(store, e, d["title"], d["spec"], d["model"])
+            elif act == "forward" and e["kind"] not in UNTRUSTED_KINDS and d["task_id"] is not None:
+                # Only people's messages are forwarded (a worker report cannot steer another task), and
+                # only to a task whose worker is still there to read them.
+                if store.one("SELECT id FROM tasks WHERE id=? AND status IN ('queued','running')", (d["task_id"],)):
+                    store.x("INSERT OR IGNORE INTO deliveries(event_id,task_id,ts) VALUES(?,?,?)",
+                            (e["id"], d["task_id"], time.time()))
+                else:
+                    act = "forward-to-finished-task"
+            text = channels.clean(d["reply"])
             if text:
                 store.add_outbox(text, _relay_thread(store, e), reply_to=e["id"], task_id=tid)
             store.x("UPDATE events SET status='done', handled_ts=?, note=? WHERE id=?", (time.time(), act, e["id"]))

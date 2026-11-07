@@ -26,6 +26,13 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 | D10 watchdog outside the system, report only | `agents/watchdog.py`, `deploy/watchdog.yaml` |
 | D11 third-party text tagged `<untrusted>`, worker isolation by pod, not by regex | `worker.untrusted`, `launcher.render_job` |
 
+## Phase 1 limits
+
+- A task ends when its worker exits: ready, failed, dropped, blocked, or out of steps (8). A finished
+  task takes no more messages (the Router does not forward to it, its threads no longer route to it);
+  to go on, ask again and the Router dispatches a new task. Resuming a blocked task is phase 2.
+- The watchdog only reports; nothing is restarted automatically.
+
 ## Develop
 
 ```bash

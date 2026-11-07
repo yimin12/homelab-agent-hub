@@ -3,7 +3,7 @@
 a worker writes REPORT.md and finishes as ready."""
 import json, re, sys
 a = sys.argv
-prompt = a[a.index("-p") + 1]
+prompt = sys.stdin.read()  # llm.call sends the prompt on stdin
 model = a[a.index("--model") + 1]
 if "New events" in prompt:  # Router
     out = []

@@ -33,7 +33,9 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
     """One `claude -p` call. Router/watchdog calls get no tools at all; workers may use tools in their
     own workspace. Returns dict(text, ok, err, latency, tokens, cost, session)."""
     model = model or MODELS.get(role, "haiku")
-    cmd = [BIN, "-p", prompt, "--model", model, "--output-format", "json", "--append-system-prompt", system]
+    # The prompt goes on stdin: argv is limited (128 KiB per argument on Linux) and long specs or
+    # follow-ups would fail with E2BIG.
+    cmd = [BIN, "-p", "--model", model, "--output-format", "json", "--append-system-prompt", system]
     if not tools and not resume:
         cmd += ["--no-session-persistence"]  # router/watchdog calls are one-shot
     if tools:
@@ -45,7 +47,7 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
     t0 = time.time()
     err, d, fatal = None, {}, False
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=prompt)
         out = p.stdout.strip()
         try:
             d = json.loads(out.splitlines()[-1]) if out else {}
@@ -60,6 +62,8 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
         err = "timeout"
     except FileNotFoundError:
         err = "claude CLI not found"
+    except OSError as e:  # e.g. resources exhausted: a failed call, not a crash
+        err = f"{type(e).__name__}: {e}"[:400]
     lat = time.time() - t0
     if err:
         if fatal:

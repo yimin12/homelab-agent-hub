@@ -52,6 +52,7 @@ class Hub:
         self.store, self.launcher, self.slack = store, launcher, slack
         self.llm = llm
         self.router_pause_until = 0
+        self.router_failures = 0
         # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
         n = router.release(store)
         if n:
@@ -59,18 +60,31 @@ class Hub:
 
     # -- loop --------------------------------------------------------------------------------------
     def tick(self):
+        """Router, workers and Slack each get their own try: a failure in one never stops the others."""
         if time.time() >= self.router_pause_until:
             try:
                 router.round_(self.store, **({"llm": self.llm} if self.llm else {}))
+                self.router_failures = 0
                 self.store.set_cfg("router_error", None) if self.store.cfg("router_error") else None
             except FatalLLMError as err:
                 # Login or quota trouble: say so on the dashboard and back off instead of hammering.
                 self.store.set_cfg("router_error", str(err)[:300])
                 self.router_pause_until = time.time() + 300
                 log("router paused:", str(err)[:120])
-        launchers.reconcile(self.store, self.launcher)
-        if self.slack:
-            self.post_slack()
+            except Exception as err:  # noqa: BLE001 - unusable answer or a bug: back off, the batch was released
+                self.router_failures += 1
+                self.router_pause_until = time.time() + min(300, 5 * 2 ** (self.router_failures - 1))
+                self.store.set_cfg("router_error", f"{type(err).__name__}: {str(err)[:200]}")
+                log(f"router round failed ({self.router_failures}x):", type(err).__name__, str(err)[:120])
+                if not isinstance(err, router.UnusableAnswer):
+                    traceback.print_exc()
+        for step in (lambda: launchers.reconcile(self.store, self.launcher), self.post_slack if self.slack else None):
+            if step is None:
+                continue
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - keep the other steps going, log the bug
+                traceback.print_exc()
 
     def loop(self):
         while True:
@@ -108,10 +122,11 @@ class Hub:
         """A Slack message. Slack may deliver the same message more than once (retries when our ack was
         late, reconnects); (channel, ts) identifies it, so later copies are dropped."""
         from .slack import dedupe_key
-        if not self.store.first_seen(dedupe_key(meta)):
-            log("slack: duplicate dropped", f"(retry {meta.get('retry_attempt', 0)})")
-            return None
-        return self.store.post_event(thread, sender, "user", text, meta)
+        with self.store.tx():  # the seen-mark and the event commit together, or neither does
+            if not self.store.first_seen(dedupe_key(meta)):
+                log("slack: duplicate dropped", f"(retry {meta.get('retry_attempt', 0)})")
+                return None
+            return self.store.post_event(thread, sender, "user", text, meta)
 
     # -- checkpoints from workers ------------------------------------------------------------------
     def checkpoint(self, tid, body):

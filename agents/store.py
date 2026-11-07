@@ -40,6 +40,7 @@ class Store:
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
+        self._add_columns("events", {"attempts": "INT DEFAULT 0"})
         self._add_columns("outbox", {"attempts": "INT DEFAULT 0", "next_try": "REAL DEFAULT 0", "error": "TEXT"})
         self.lock = threading.RLock()
         self.version = 0  # bumped on every write; the SSE stream pushes when it changes
@@ -54,8 +55,8 @@ class Store:
     def x(self, sql, args=()):
         with self.lock:
             cur = self.c.execute(sql, args)
-            if not sql.lstrip().upper().startswith("SELECT"):
-                self.version += 1
+            if cur.rowcount and not sql.lstrip().upper().startswith("SELECT"):
+                self.version += 1  # only real changes wake the dashboard stream
             return cur
 
     def rows(self, sql, args=()):
@@ -145,7 +146,6 @@ class _Tx:
     def __exit__(self, et, ev, tb):
         try:
             self.s.c.execute("ROLLBACK" if et else "COMMIT")
-            self.s.version += 1
         finally:
             self.s.lock.release()
         return False

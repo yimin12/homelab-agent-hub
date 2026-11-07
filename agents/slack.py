@@ -196,13 +196,13 @@ class SocketMode:
             if op != 1:  # pong and others: liveness only
                 continue
             env = json.loads(payload)
-            if env.get("envelope_id"):
-                sock.sendall(encode_frame(json.dumps({"envelope_id": env["envelope_id"]})))
             if env.get("type") == "disconnect":
                 return
             ev = to_event(env, self.bot_user)
             if ev:
-                self.on_event(*ev)
+                self.on_event(*ev)  # stored first: if this raises we do not ack, and Slack retries
+            if env.get("envelope_id"):
+                sock.sendall(encode_frame(json.dumps({"envelope_id": env["envelope_id"]})))
 
     def run_forever(self):
         try:

@@ -103,7 +103,8 @@ class Routing(unittest.TestCase):
         s = store()
         e = s.post_event("dashboard", "dashboard:u", "user", "hi")
         llm = lambda p, **kw: {"text": "not json", "ok": True, "err": None, "latency": 0, "tokens": 0, "cost": 0}  # noqa: E731
-        router.round_(s, llm=llm)
+        with self.assertRaises(router.UnusableAnswer):
+            router.round_(s, llm=llm)
         self.assertEqual(s.one("SELECT status FROM events WHERE id=?", (e,))["status"], "pending")
 
     def test_bots_dropped_before_model(self):
@@ -355,6 +356,134 @@ class Review(unittest.TestCase):
             self.assertFalse(r["ok"])
         finally:
             llm_mod.BIN = old
+
+
+class Review2(unittest.TestCase):
+    """Fixes from the second review: a poison batch cannot stall the hub."""
+
+    def test_malformed_decisions_do_not_crash_and_string_ids_match(self):
+        s = store()
+        a = s.post_event("dashboard", "dashboard:u", "user", "first")
+        b = s.post_event("slack:C1:1", "slack:U1", "user", "second")
+        dec = [{"id": [a]}, {"id": str(b), "action": "dispatch", "title": ["x"], "spec": 5, "model": "rm -rf",
+                             "reply": {"no": 1}}, "junk", {"id": a, "action": "reply", "reply": ["list"]}]
+        self.assertEqual(router.round_(s, llm=fake_llm(dec)), 2)
+        t = s.one("SELECT title, spec, model FROM tasks")
+        self.assertEqual((t["title"], t["spec"], t["model"]), ("second", "second", "sonnet"))
+        self.assertEqual({r["status"] for r in s.rows("SELECT status FROM events")}, {"done"})
+        self.assertEqual(s.rows("SELECT * FROM outbox"), [])
+
+    def test_answer_for_no_event_is_unusable(self):
+        s = store()
+        e = s.post_event("dashboard", "dashboard:u", "user", "x")
+        with self.assertRaises(router.UnusableAnswer):
+            router.round_(s, llm=fake_llm([{"id": e + 100, "action": "ignore"}]))
+        self.assertEqual(s.one("SELECT status FROM events WHERE id=?", (e,))["status"], "pending")
+
+    def test_poison_batch_is_given_up(self):
+        s = store()
+        e = s.post_event("dashboard", "dashboard:u", "user", "poison")
+        for _ in range(router.MAX_ATTEMPTS):
+            with self.assertRaises(router.UnusableAnswer):
+                router.round_(s, llm=fake_llm("nonsense"))
+        row = s.one("SELECT status, note, attempts FROM events WHERE id=?", (e,))
+        self.assertEqual((row["status"], row["note"], row["attempts"]), ("failed", "router gave up", router.MAX_ATTEMPTS))
+        llm = fake_llm([])
+        self.assertEqual(router.round_(s, llm=llm), 0)
+        self.assertEqual(llm.calls, [])
+
+    def test_tick_isolates_steps_and_backs_off(self):
+        s = store()
+        s.post_event("dashboard", "dashboard:u", "user", "x")
+        s.x("INSERT INTO tasks(ts,title,spec,model,status) VALUES(0,'q','s','sonnet','queued')")
+
+        class L:
+            started = []
+
+            def start(self, t):
+                self.started.append(t["id"])
+                return "task-1"
+
+            def status(self, name):
+                return "running"
+        lau = L()
+        h = hub.Hub(s, lau, llm=raising_llm(TypeError("boom")))
+        h.tick()
+        self.assertEqual(lau.started, [1])  # workers still start although the Router failed
+        self.assertGreater(h.router_pause_until, time.time())
+        self.assertIn("boom", s.cfg("router_error"))
+        first = h.router_pause_until
+        h.router_pause_until = 0
+        h.tick()
+        self.assertGreater(h.router_pause_until - time.time(), first - time.time())  # longer pause
+
+    def test_idle_round_does_not_wake_stream(self):
+        s = store()
+        v = s.version
+        router.round_(s, llm=fake_llm([]))
+        launcher.reconcile(s, launcher.LocalLauncher())
+        self.assertEqual(s.version, v)
+        s.post_event("dashboard", "dashboard:u", "user", "x")
+        self.assertGreater(s.version, v)
+
+    def test_forward_to_finished_task_is_not_queued(self):
+        s = store()
+        done = s.x("INSERT INTO tasks(ts,title,spec,model,status) VALUES(0,'t','s','sonnet','done')").lastrowid
+        e = s.post_event("dashboard", "dashboard:u", "user", "more")
+        router.round_(s, llm=fake_llm([{"id": e, "action": "forward", "task_id": done, "reply": "ok"}]))
+        self.assertEqual(s.rows("SELECT * FROM deliveries"), [])
+        self.assertEqual(s.one("SELECT note FROM events WHERE id=?", (e,))["note"], "forward-to-finished-task")
+
+    def test_slack_ack_only_after_store(self):
+        a, b = socket.socketpair()
+
+        def boom(*ev):
+            raise RuntimeError("db locked")
+        sm = slack.SocketMode("xapp", "xoxb", boom)
+        env = {"type": "events_api", "envelope_id": "e1", "payload": {"event": {
+            "type": "message", "channel": "C1", "channel_type": "channel", "user": "U1", "text": "hi", "ts": "1.0"}}}
+        data = json.dumps(env).encode()
+        b.sendall(bytes([0x81, 126]) + struct.pack(">H", len(data)) + data)
+        with self.assertRaises(RuntimeError):
+            sm.serve(a, slack.Reader(a), ping_every=5, dead_after=5)
+        b.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            b.recv(10)  # no ack went out, so Slack will redeliver
+        a.close()
+        b.close()
+        # and a failed insert leaves no seen-mark behind
+        h = hub.Hub(store(), launcher.LocalLauncher())
+        meta = {"channel": "C1", "ts": "1.0"}
+        real, h.store.post_event = h.store.post_event, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x"))
+        with self.assertRaises(RuntimeError):
+            h.slack_event("slack:C1:1.0", "slack:U1", "hi", meta)
+        h.store.post_event = real
+        self.assertIsNotNone(h.slack_event("slack:C1:1.0", "slack:U1", "hi", meta))
+
+    def test_k8s_api_unreachable_is_not_gone(self):
+        class K(launcher.K8sLauncher):
+            def __init__(self):
+                self.base, self.ctx = "https://127.0.0.1:9", None
+        k = K()
+        k.SA = tempfile.mkdtemp()
+        with open(os.path.join(k.SA, "token"), "w") as f:
+            f.write("t")
+        self.assertEqual(k.status("task-1"), "running")
+
+    def test_prompt_goes_on_stdin(self):
+        d = tempfile.mkdtemp()
+        stub = os.path.join(d, "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nn=$(wc -c | tr -d ' ')\n"
+                    "echo \"{\\\"type\\\":\\\"result\\\",\\\"result\\\":\\\"$n $#\\\"}\"\n")
+        os.chmod(stub, 0o755)
+        old, llm_mod.BIN = llm_mod.BIN, stub
+        try:
+            r = llm_mod.call("x" * 300_000)  # far above the argv limit for one argument
+        finally:
+            llm_mod.BIN = old
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["text"].startswith("300000 "))
 
 
 class Tokens(unittest.TestCase):

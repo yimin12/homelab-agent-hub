@@ -109,6 +109,8 @@ class K8sLauncher:
                 return r.status, json.load(r)
         except urllib.error.HTTPError as err:
             return err.code, {}
+        except (urllib.error.URLError, OSError, ValueError) as err:  # API server unreachable: no answer
+            return 599, {"error": type(err).__name__}
 
     def start(self, task):
         tid, name = task["id"], job_name(task["id"])
@@ -132,6 +134,8 @@ class K8sLauncher:
         code, j = self._req("GET", f"/apis/batch/v1/namespaces/{NS}/jobs/{name}")
         if code == 404:
             return "gone"
+        if code >= 300:
+            return "running"  # unknown (API trouble): ask again next round, never conclude "gone"
         st = j.get("status", {})
         if st.get("succeeded"):
             return "succeeded"

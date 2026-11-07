@@ -69,11 +69,22 @@ jobs:
     concurrency: {group: deploy, cancel-in-progress: false}
     steps:
       - uses: actions/checkout@v4
-        with: {ref: main}
+        with: {ref: main, fetch-depth: 0}
       - name: Point deploy/ at the new image
         run: |
-          sed -i "s/^    newTag: .*/    newTag: sha-${GITHUB_SHA}/" deploy/kustomization.yaml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Deploy sha-${GITHUB_SHA::7}"
-          git push
+          for attempt in 1 2 3; do
+            git pull --rebase --quiet origin main
+            cur=$(sed -n 's/^    newTag: sha-//p' deploy/kustomization.yaml)
+            # Runs can finish out of order: never replace a newer deployed commit with an older one.
+            if [ -n "$cur" ] && [ "$cur" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$cur" 2>/dev/null; then
+              echo "deployed $cur is newer than $GITHUB_SHA; nothing to do"; exit 0
+            fi
+            [ "$cur" = "$GITHUB_SHA" ] && { echo "already deployed"; exit 0; }
+            sed -i "s/^    newTag: .*/    newTag: sha-${GITHUB_SHA}/" deploy/kustomization.yaml
+            git commit -qam "Deploy sha-${GITHUB_SHA::7}"
+            git push && exit 0
+            git reset --hard --quiet origin/main
+          done
+          exit 1
