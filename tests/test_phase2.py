@@ -671,7 +671,8 @@ class ReviewNotes(unittest.TestCase):
                 body = {"type": "file", "sha": "blob-a", "content": ""}
             elif path.startswith("/contents/new.py"):
                 raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
-            elif path.startswith("/branches/") and m == "DELETE":
+            elif path.startswith("/branches/"):
+                assert "%2F" not in path, path  # Forgejo needs the branch's slashes raw
                 raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
             elif path == "/pulls" and m == "POST":
                 raise urllib.error.HTTPError(req.full_url, 409, "exists", {}, None)

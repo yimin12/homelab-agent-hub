@@ -193,7 +193,7 @@ class Client:
 
     def default_branch(self, repo):
         br = self.req("GET", f"/repos/{OWNER}/{repo}")["default_branch"]
-        sha = self.req("GET", f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(br, safe='')}")["commit"]["id"]
+        sha = self.req("GET", f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(br, safe='/')}")["commit"]["id"]
         return br, sha
 
     def tarball(self, repo, sha):
@@ -231,9 +231,13 @@ class Client:
             if cur:
                 f["sha"] = cur["sha"]
             files.append(f)
+        # Our own branch from an earlier attempt whose PR step failed: start it again. Forgejo routes
+        # branch names with their slashes raw (an encoded %2F gives HTTP 500, not 404).
+        ref = f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(branch, safe='/')}"
         try:
-            self.req("DELETE", f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(branch, safe='')}")
-        except GitHubError as err:  # our own branch from an earlier attempt whose PR step failed
+            self.req("GET", ref)
+            self.req("DELETE", ref)
+        except GitHubError as err:
             if "HTTP 404" not in str(err):
                 raise
         self.req("POST", f"/repos/{OWNER}/{repo}/contents",
