@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 
 from .llm import FatalLLMError, call, extract_json
@@ -45,11 +46,29 @@ SYSTEM = """You are a Worker in a homelab agent system. You do exactly one task 
   failed = cannot be done; dropped = the task no longer makes sense."""
 
 
-def hub(method, path, body=None):
-    req = urllib.request.Request(HUB + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"X-Worker-Token": TOKEN, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+HUB_RETRY_SECONDS = float(os.environ.get("WORKER_HUB_RETRY_SECONDS", "600"))
+
+
+def hub(method, path, body=None, retry_for=None):
+    """Call the hub. Connection errors and 5xx are retried with backoff for up to retry_for seconds: the
+    hub restarts on every deploy (Recreate) and a worker must ride that out. 4xx is final."""
+    retry_for = HUB_RETRY_SECONDS if retry_for is None else retry_for
+    end, delay = time.time() + retry_for, 2
+    while True:
+        req = urllib.request.Request(HUB + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"X-Worker-Token": TOKEN, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as err:
+            if err.code < 500 or time.time() + delay > end:
+                raise
+        except (urllib.error.URLError, OSError):
+            if time.time() + delay > end:
+                raise
+        time.sleep(delay)
+        delay = min(30, delay * 2)
 
 
 def read_report():

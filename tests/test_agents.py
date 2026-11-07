@@ -486,6 +486,66 @@ class Review2(unittest.TestCase):
         self.assertTrue(r["text"].startswith("300000 "))
 
 
+class Review3(unittest.TestCase):
+    """Fixes from the third review (reliability)."""
+
+    def test_worker_rides_out_a_hub_restart(self):
+        calls = []
+        real_open, real_sleep = worker.urllib.request.urlopen, worker.time.sleep
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_open(req, timeout=None):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise urllib.error.URLError("connection refused")
+            if len(calls) == 2:
+                raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, None)
+            return Resp(b'{"ok": true}')
+        worker.urllib.request.urlopen, worker.time.sleep = fake_open, lambda s: None
+        try:
+            self.assertEqual(worker.hub("GET", "/api/internal/tasks/1/followups", retry_for=60), {"ok": True})
+            calls.clear()
+
+            def denied(req, timeout=None):
+                calls.append(1)
+                raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
+            worker.urllib.request.urlopen = denied
+            with self.assertRaises(urllib.error.HTTPError):
+                worker.hub("GET", "/x", retry_for=60)
+            self.assertEqual(len(calls), 1)  # 4xx is not retried
+        finally:
+            worker.urllib.request.urlopen, worker.time.sleep = real_open, real_sleep
+
+    def test_start_failures_back_off_then_fail_the_task(self):
+        s = store()
+        tid = s.x("INSERT INTO tasks(ts,title,spec,model,status) VALUES(0,'t','s','sonnet','queued')").lastrowid
+
+        class Broken:
+            tries = 0
+
+            def start(self, t):
+                self.tries += 1
+                raise RuntimeError("job create failed: HTTP 403")
+        b = Broken()
+        launcher.reconcile(s, b)
+        launcher.reconcile(s, b)  # within the backoff: no second API call
+        self.assertEqual(b.tries, 1)
+        for _ in range(launcher.START_ATTEMPTS):
+            launcher.START_BACKOFF[tid] = (launcher.START_BACKOFF.get(tid, (0, 0))[0], 0)
+            launcher.reconcile(s, b)
+        t = s.one("SELECT status, state, attention FROM tasks WHERE id=?", (tid,))
+        self.assertEqual((t["status"], t["state"]), ("failed", "failed"))
+        self.assertIn("HTTP 403", t["attention"])
+        self.assertEqual(b.tries, launcher.START_ATTEMPTS)
+        self.assertEqual(len(s.rows("SELECT * FROM events WHERE kind='report'")), 1)
+
+
 class Tokens(unittest.TestCase):
     """3. Per-task worker tokens and a separate watchdog token."""
 
@@ -605,6 +665,11 @@ class Http(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/internal/overview", headers=wd)[0], 200)
         self.assertEqual(self.req("GET", "/api/internal/nothing", headers=wd)[0], 401)
         self.assertEqual(s.one("SELECT state FROM tasks WHERE id=?", (t2,))["state"], "progress")
+
+    def test_non_object_body_is_400(self):
+        d = {"X-Agents-Token": "dash-secret"}
+        for body in ([], "x", 5):
+            self.assertEqual(self.req("POST", "/api/messages", body, d)[0], 400)
 
     def test_non_ascii_token_is_401_not_a_crash(self):
         for h in ({"X-Agents-Token": "é"}, {"X-Watchdog-Token": "ü"}, {"X-Worker-Token": "ß"}):

@@ -187,9 +187,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 1_000_000:
-            raise ValueError("too large")
-        return json.loads(self.rfile.read(n) or b"{}")
+        if n < 0 or n > 1_000_000:
+            raise ValueError("bad length")
+        b = json.loads(self.rfile.read(n) or b"{}")
+        if not isinstance(b, dict):
+            raise ValueError("body must be a JSON object")
+        return b
 
     def route(self, method):
         path = self.path.split("?")[0].rstrip("/")
@@ -210,7 +213,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.route("POST")
-        except ValueError:
+        except (ValueError, TypeError):
+            self.close_connection = True  # the body may be unread
             self.send(400, {"error": "bad request"})
 
     # -- dashboard API ---------------------------------------------------------------------------

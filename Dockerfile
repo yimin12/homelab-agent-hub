@@ -7,7 +7,7 @@ FROM python:3.13-alpine
 # Tools workers commonly need; pip and setuptools are removed (unused, and their vendored packages
 # fail the Trivy gate).
 RUN apk add --no-cache bash git ripgrep curl ca-certificates && \
-    python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null; \
+    (python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null || true) && \
     rm -rf /usr/local/lib/python3.*/ensurepip /usr/local/lib/python3.*/site-packages/pip* \
            /usr/local/lib/python3.*/site-packages/setuptools* /usr/local/bin/pip* && \
     adduser -D -u 10001 -h /home/agent agent

@@ -16,6 +16,8 @@ IMAGE = os.environ.get("AGENTS_IMAGE", "ghcr.io/yimin12/homelab-agents:main")
 HUB_URL = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
 DEADLINE = int(os.environ.get("WORKER_DEADLINE_SECONDS", str(4 * 3600)))
+START_ATTEMPTS = 6  # about 2.5 minutes of retries (5s·2^n) before a task that cannot start is failed
+START_BACKOFF = {}  # task id -> (failed attempts, next try); in memory: a hub restart simply retries
 FINISHED_STATES = ("ready", "failed", "dropped", "blocked", "waiting")  # a worker may exit after these
 
 
@@ -199,12 +201,26 @@ def reconcile(store, launcher):
             store.log_step(t["id"], "hub", "worker-ended", st)
             store.post_event(f"task:{t['id']}", "hub", "report", f"task {t['id']} failed: worker ended ({st}) without a result")
     slots = MAX_WORKERS - len(store.rows("SELECT id FROM tasks WHERE status='running'"))
-    for t in store.rows("SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT ?", (max(0, slots),)):
+    now = time.time()
+    for t in store.rows("SELECT * FROM tasks WHERE status='queued' ORDER BY id"):
+        if slots <= 0:
+            break
+        if START_BACKOFF.get(t["id"], (0, 0))[1] > now:
+            continue
+        slots -= 1
         try:
             name = launcher.start(t)
-        except Exception as err:  # noqa: BLE001 - report and keep the hub alive
-            store.log_step(t["id"], "hub", "start-failed", str(err)[:300])
+        except Exception as err:  # noqa: BLE001 - report, back off, give up after START_ATTEMPTS
+            n = START_BACKOFF.get(t["id"], (0, 0))[0] + 1
+            START_BACKOFF[t["id"]] = (n, now + min(300, 5 * 2 ** (n - 1)))
+            store.log_step(t["id"], "hub", f"start-failed ({n})", str(err)[:300])
+            if n >= START_ATTEMPTS:
+                START_BACKOFF.pop(t["id"], None)
+                msg = f"worker could not be started: {str(err)[:200]}"
+                store.save_task(t["id"], status="failed", state="failed", attention=msg)
+                store.post_event(f"task:{t['id']}", "hub", "report", f"task {t['id']} failed: {msg}")
             continue
+        START_BACKOFF.pop(t["id"], None)
         store.save_task(t["id"], status="running", job=name)
         store.x("INSERT INTO jobs(ts,task_id,name,status,started) VALUES(?,?,?,?,?)",
                 (time.time(), t["id"], name, "running", time.time()))
