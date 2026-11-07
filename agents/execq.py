@@ -47,7 +47,8 @@ def reap(store, now=None):
                 store.x("UPDATE exec_jobs SET status='failed', finished_ts=?, lease=NULL, "
                         "error='the executor lost this job (no heartbeat) too many times' WHERE id=?", (now, j["id"]))
             else:
-                store.x("UPDATE exec_jobs SET status='queued', lease=NULL, lease_until=NULL WHERE id=?", (j["id"],))
+                # Keep the lease: an executor that was only asleep can take the job back with it (heartbeat).
+                store.x("UPDATE exec_jobs SET status='queued', lease_until=NULL WHERE id=?", (j["id"],))
             n += 1
     return n
 
@@ -75,7 +76,10 @@ def _held(store, job_id, lease):
     j = store.one("SELECT * FROM exec_jobs WHERE id=?", (job_id,))
     if not j:
         return None
-    if j["status"] == "claimed" and j["lease"] != lease:
+    if j["status"] in FINAL:
+        return j
+    # claimed: the current lease; queued: the lease it held before it ran out (never claimed: none matches)
+    if not lease or j["lease"] != lease:
         raise Conflict()
     return j
 
@@ -86,9 +90,11 @@ def heartbeat(store, job_id, lease):
         j = _held(store, job_id, lease)
         if not j:
             return {"ok": False, "cancel": True}
-        if j["status"] != "claimed":
-            return {"ok": False, "cancel": True}  # finished, cancelled, or requeued after the lease ran out
-        store.x("UPDATE exec_jobs SET lease_until=? WHERE id=?", (time.time() + LEASE, job_id))
+        if j["status"] in FINAL:
+            return {"ok": False, "cancel": True}
+        # claimed: extend. queued with our old lease: the lease ran out while the executor slept but nobody
+        # else claimed it, so the job is still ours - take it back instead of killing a running job.
+        store.x("UPDATE exec_jobs SET status='claimed', lease_until=? WHERE id=?", (time.time() + LEASE, job_id))
         return {"ok": True, "cancel": False}
 
 

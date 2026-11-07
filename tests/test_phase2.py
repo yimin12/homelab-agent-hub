@@ -127,6 +127,33 @@ class ExecQueue(unittest.TestCase):
         self.assertEqual(execq.finish(s, a, j["lease"], True, 0, {"summary": "late"}), {"ok": True})
         self.assertIsNone(execq.claim(s, "mac"))
 
+    def test_sleeping_executor_takes_its_job_back(self):
+        s = store()
+        a = execq.submit(s, "mac", "obsidian_read", {"vault": "v", "path": "a.md"})
+        j = execq.claim(s, "mac")
+        execq.reap(s, now=time.time() + execq.LEASE + 1)  # lid closed past the lease
+        self.assertEqual(execq.heartbeat(s, a, j["lease"]), {"ok": True, "cancel": False})  # woke up: still ours
+        self.assertEqual(s.one("SELECT status FROM exec_jobs WHERE id=?", (a,))["status"], "claimed")
+        self.assertEqual(execq.finish(s, a, j["lease"], True, 0, {"summary": "ok"}), {"ok": True})
+        self.assertEqual(s.one("SELECT status FROM exec_jobs WHERE id=?", (a,))["status"], "done")
+
+    def test_requeued_job_claimed_by_someone_else(self):
+        s = store()
+        a = execq.submit(s, "mac", "obsidian_read", {"vault": "v", "path": "a.md"})
+        old = execq.claim(s, "mac")
+        execq.reap(s, now=time.time() + execq.LEASE + 1)
+        new = execq.claim(s, "mac")  # a restarted daemon claims it again
+        with self.assertRaises(execq.Conflict):
+            execq.heartbeat(s, a, old["lease"])
+        self.assertEqual(execq.heartbeat(s, a, new["lease"])["ok"], True)
+
+    def test_result_for_unclaimed_job_is_rejected(self):
+        s = store()
+        a = execq.submit(s, "mac", "obsidian_read", {"vault": "v", "path": "a.md"})
+        for lease in ("", "guess"):
+            with self.assertRaises(execq.Conflict):
+                execq.finish(s, a, lease, True, 0, {})
+
     def test_capability_filter_and_status(self):
         s = store()
         execq.submit(s, "mac", "transcribe", {"url": "https://youtu.be/x"})
@@ -537,8 +564,6 @@ class WorkerMacJobs(unittest.TestCase):
         self.assertIn("transcribe", worker.SYSTEM)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ReviewNotes(unittest.TestCase):
@@ -668,3 +693,7 @@ class ReviewNotes2(unittest.TestCase):
         finally:
             github.issue_spec = real
         self.assertEqual(github.poll(s, gh, "on"), 1)  # not lost: the seen-mark was rolled back too
+
+
+if __name__ == "__main__":
+    unittest.main()

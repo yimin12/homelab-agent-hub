@@ -72,7 +72,8 @@ def extract(data, dest):
 def changed(repo, base):
     """-> [(status, path)] of the working tree against the baseline commit (by sha: the model may move HEAD)."""
     git(["add", "-A"], repo)
-    rc, out = sh(["git", "diff", "--cached", "--name-status", "--no-renames", base], repo, timeout=60)
+    rc, out = sh(["git", "-c", "core.quotePath=false", "diff", "--cached", "--name-status", "--no-renames", base],
+                 repo, timeout=60)
     rows = []
     for line in out.splitlines():
         parts = line.split("\t")

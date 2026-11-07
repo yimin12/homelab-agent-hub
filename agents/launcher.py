@@ -36,6 +36,7 @@ def render_job(task_id, model="sonnet", image=IMAGE, hub=HUB_URL, deadline=DEADL
         {"name": "HUB_URL", "value": hub},
         {"name": "WORKER_MODEL", "value": model if model in ("sonnet", "opus", "haiku") else "sonnet"},
         {"name": "HOME", "value": "/home/agent"},
+        {"name": "WORKER_DEADLINE_SECONDS", "value": str(deadline)},
         {"name": "CLAUDE_CODE_OAUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "claude", "key": "CLAUDE_CODE_OAUTH_TOKEN"}}},
         {"name": "WORKER_TOKEN", "valueFrom": {"secretKeyRef": {"name": job_name(task_id), "key": "WORKER_TOKEN"}}},
     ]

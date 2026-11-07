@@ -26,7 +26,12 @@ MODEL = os.environ.get("WORKER_MODEL", "sonnet")
 MAX_STEPS = int(os.environ.get("WORKER_MAX_STEPS", "8"))
 WAIT_MAX = int(os.environ.get("WORKER_WAIT_SECONDS", "7200"))
 POLL = float(os.environ.get("WORKER_POLL_SECONDS", "20"))
-EXEC_WAIT_MAX = int(os.environ.get("WORKER_EXEC_WAIT_SECONDS", str(3 * 3600 + 1800)))  # below the Job deadline
+EXEC_WAIT_MAX = int(os.environ.get("WORKER_EXEC_WAIT_SECONDS", str(3 * 3600 + 1800)))
+# The Job's activeDeadlineSeconds: a Mac wait must end early enough for one more model call and the
+# report, so the task ends with a clear "blocked" message instead of the Job being killed.
+DEADLINE = int(os.environ.get("WORKER_DEADLINE_SECONDS", "14400"))
+STARTED = time.time()
+FINAL_MARGIN = 2700
 MAX_MAC_JOBS = 5  # per step
 REPORT = "REPORT.md"
 
@@ -164,7 +169,7 @@ def run_mac_jobs(step, requests):
     if ids:
         checkpoint(step, {"state": "waiting", "summary": f"waiting for Mac job(s) {', '.join(map(str, ids))}",
                           "attention": ""}, "exec-wait")
-        end = time.time() + EXEC_WAIT_MAX
+        end = min(time.time() + EXEC_WAIT_MAX, STARTED + DEADLINE - FINAL_MARGIN)
         while True:
             jobs = {j["id"]: j for j in hub("GET", f"/api/internal/tasks/{TASK}/exec")["jobs"] if j["id"] in ids}
             if all(jobs.get(i, {}).get("status") in ("done", "failed", "cancelled") for i in ids):
@@ -210,7 +215,7 @@ def main():
             if prompt is None:
                 checkpoint(step, {"state": "blocked", "summary": v.get("summary", ""),
                                   "attention": f"Mac job(s) {', '.join(map(str, ids))} did not finish in "
-                                               f"{EXEC_WAIT_MAX // 3600} h (is the Mac executor offline?). "
+                                               f"{max(0, int(time.time() - STARTED)) // 60} min into the task (is the Mac executor offline?). "
                                                "They were cancelled; ask again once it is back."}, "exec-timeout")
                 return 0
             continue
