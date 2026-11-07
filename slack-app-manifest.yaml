@@ -1,0 +1,29 @@
+# Slack App for homelab-agents (develop.md 24). Create it at https://api.slack.com/apps → Create New App →
+# From a manifest → paste this file. Socket Mode: Slack pushes events over an outbound WebSocket, so the
+# cluster needs no public URL.
+display_information:
+  name: Homelab Agents
+  description: Router for the homelab agent system (dispatches tasks to workers in the k3s cluster)
+  background_color: "#1d1638"
+features:
+  bot_user:
+    display_name: homelab-agents
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read   # @homelab-agents in a channel
+      - channels:history    # messages in public channels the bot is in (#agents)
+      - im:history          # direct messages to the bot
+      - chat:write          # replies (in the same thread)
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.im
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

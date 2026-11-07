@@ -1,0 +1,9 @@
+# Applied by Argo CD (app "agents" in the homelab repo). CI sets newTag after tests and the image scan
+# pass; do not edit by hand except to roll back.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agents
+resources: [hub.yaml, watchdog.yaml]
+images:
+  - name: ghcr.io/yimin12/homelab-agents
+    newTag: main

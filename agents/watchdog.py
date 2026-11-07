@@ -1,0 +1,62 @@
+"""Watchdog (D10): runs outside the hub as a CronJob every 15 minutes. For every running task a light
+model reads the recent step log and judges ok / stuck / drift / error. Anything but ok is posted back as
+an escalation event; the Router decides whether a person needs to hear about it. Report only: the
+watchdog never stops or restarts workers in phase 1."""
+import json
+import os
+import sys
+import time
+import urllib.request
+
+from .llm import FatalLLMError, call, extract_json
+
+HUB = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
+TOKEN = os.environ.get("WORKER_TOKEN", "")
+SYSTEM = "You audit agent workers from outside the system. Output only JSON."
+
+
+def hub(method, path, body=None):
+    req = urllib.request.Request(HUB + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Worker-Token": TOKEN, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def prompt(task, now):
+    steps = "\n".join(f"[-{now - s['ts']:.0f}s] {s['actor']} {s['step']}: {s['note']}" for s in reversed(task["steps"]))
+    return (f"Task: {task['title']}\nGoal/spec (first 1500 chars):\n{(task['spec'] or '')[:1500]}\n\n"
+            f"Current state: {task['state']}; last update {now - (task['updated'] or now):.0f}s ago.\n"
+            f"Recent activity (oldest first):\n{steps or '(none)'}\n\n"
+            "Verdicts: ok = substantive progress toward the goal; stuck = no new progress for a long time or the "
+            "same failure repeating; drift = work unrelated to the goal; error = blocked by infrastructure or "
+            "model failures.\n"
+            'Return JSON: {"verdict": "ok|stuck|drift|error", "reason": "<=25 words"}')
+
+
+def judge(task, now, llm=call):
+    r = llm(prompt(task, now), role="watchdog", system=SYSTEM)
+    j = extract_json(r["text"]) if r["ok"] else None
+    if not isinstance(j, dict) or j.get("verdict") not in ("ok", "stuck", "drift", "error"):
+        return {"verdict": "unknown", "reason": r.get("err") or "unparsed"}
+    return j
+
+
+def main():
+    ov = hub("GET", "/api/internal/overview")
+    flagged = 0
+    for t in ov["tasks"]:
+        try:
+            v = judge(t, ov["now"])
+        except FatalLLMError as err:
+            print("watchdog: model access failed:", str(err)[:120], file=sys.stderr)
+            return 1
+        print(f"task {t['id']}: {v['verdict']} — {v.get('reason', '')}")
+        if v["verdict"] in ("stuck", "drift", "error"):
+            hub("POST", "/api/internal/escalations", {"task_id": t["id"], "verdict": v["verdict"], "reason": v.get("reason", "")})
+            flagged += 1
+    print(f"{len(ov['tasks'])} running, {flagged} flagged at {time.strftime('%H:%M:%S')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

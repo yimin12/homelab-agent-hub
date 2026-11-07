@@ -1,0 +1,134 @@
+"""SQLite state store (WAL). The hub process is the only writer; workers and the watchdog talk to the
+hub over HTTP. Tables follow superagent-mini (research report 02), trimmed to what phase 1 uses."""
+import json
+import sqlite3
+import threading
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, thread TEXT, sender TEXT, kind TEXT,
+    text TEXT, meta TEXT DEFAULT '{}', status TEXT DEFAULT 'pending', handled_ts REAL, batch_id INT, note TEXT);
+CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, event_id INT, task_id INT, ts REAL,
+    consumed INT DEFAULT 0, consumed_ts REAL, UNIQUE(event_id, task_id));
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, ts REAL, title TEXT, spec TEXT, model TEXT,
+    status TEXT DEFAULT 'queued', state TEXT DEFAULT 'progress', attention TEXT, summary TEXT,
+    step INT DEFAULT 0, job TEXT, origin_thread TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS subscriptions(task_id INT, thread TEXT, PRIMARY KEY(task_id, thread));
+CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, ts REAL, sender TEXT, reply_to INT, thread TEXT,
+    text TEXT, task_id INT, posted TEXT DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, ts REAL, task_id INT, name TEXT, status TEXT,
+    started REAL, ended REAL, note TEXT);
+CREATE TABLE IF NOT EXISTS steplog(id INTEGER PRIMARY KEY, ts REAL, task_id INT, actor TEXT, step TEXT, note TEXT);
+CREATE TABLE IF NOT EXISTS router_runs(id INTEGER PRIMARY KEY, ts REAL, n_events INT, latency REAL,
+    tokens INT, cost REAL, ok INT);
+CREATE INDEX IF NOT EXISTS events_status ON events(status);
+CREATE INDEX IF NOT EXISTS steplog_task ON steplog(task_id);
+"""
+
+# Task states reported by workers (report 01 §5.1): progress waiting ready blocked failed dropped.
+STATES = ("progress", "waiting", "ready", "blocked", "failed", "dropped")
+FINAL = ("ready", "failed", "dropped")
+
+
+class Store:
+    """Thread-safe wrapper: one connection, one lock (the hub serves HTTP from several threads)."""
+
+    def __init__(self, path):
+        self.c = sqlite3.connect(path, timeout=60, isolation_level=None, check_same_thread=False)
+        self.c.row_factory = sqlite3.Row
+        self.c.execute("PRAGMA journal_mode=WAL")
+        self.c.executescript(SCHEMA)
+        self.lock = threading.RLock()
+        self.version = 0  # bumped on every write; the SSE stream pushes when it changes
+
+    def x(self, sql, args=()):
+        with self.lock:
+            cur = self.c.execute(sql, args)
+            if not sql.lstrip().upper().startswith("SELECT"):
+                self.version += 1
+            return cur
+
+    def rows(self, sql, args=()):
+        with self.lock:
+            return [dict(r) for r in self.c.execute(sql, args).fetchall()]
+
+    def one(self, sql, args=()):
+        r = self.rows(sql, args)
+        return r[0] if r else None
+
+    def tx(self):
+        return _Tx(self)
+
+    # config ------------------------------------------------------------------------------------
+    def cfg(self, key, default=None):
+        r = self.one("SELECT value FROM config WHERE key=?", (key,))
+        return json.loads(r["value"]) if r else default
+
+    def set_cfg(self, key, value):
+        self.x("INSERT OR REPLACE INTO config(key,value) VALUES(?,?)", (key, json.dumps(value)))
+
+    # writes ------------------------------------------------------------------------------------
+    def post_event(self, thread, sender, kind, text, meta=None):
+        return self.x("INSERT INTO events(ts,thread,sender,kind,text,meta) VALUES(?,?,?,?,?,?)",
+                      (time.time(), thread, sender, kind, text, json.dumps(meta or {}))).lastrowid
+
+    def log_step(self, task_id, actor, step, note=""):
+        self.x("INSERT INTO steplog(ts,task_id,actor,step,note) VALUES(?,?,?,?,?)",
+               (time.time(), task_id, actor, step, (note or "")[:2000]))
+
+    def save_task(self, tid, **kw):
+        kw["updated"] = time.time()
+        sets = ",".join(f"{k}=?" for k in kw)
+        self.x(f"UPDATE tasks SET {sets} WHERE id=?", (*kw.values(), tid))
+
+    def add_outbox(self, text, thread, reply_to=None, task_id=None, sender="router"):
+        return self.x("INSERT INTO outbox(ts,sender,reply_to,thread,text,task_id) VALUES(?,?,?,?,?,?)",
+                      (time.time(), sender, reply_to, thread, text, task_id)).lastrowid
+
+    def route_subscriptions(self):
+        """Deterministic, model-free delivery (D4): events on a thread some task subscribes to go straight
+        to those tasks and never reach the Router. A worker's own posts are not echoed back to it."""
+        n = 0
+        live = "SELECT s.task_id FROM subscriptions s JOIN tasks t ON t.id=s.task_id WHERE s.thread=? " \
+               "AND t.status IN ('queued','running')"  # finished tasks no longer take messages
+        evs = [e for e in self.rows("SELECT id, thread, sender FROM events WHERE status='pending' AND kind IN "
+                                    "('user','followup')") if self.rows(live, (e["thread"],))]
+        for e in evs:
+            with self.tx():
+                for s in self.rows(live, (e["thread"],)):
+                    if e["sender"] == f"worker:{s['task_id']}":
+                        continue
+                    self.x("INSERT OR IGNORE INTO deliveries(event_id,task_id,ts) VALUES(?,?,?)",
+                           (e["id"], s["task_id"], time.time()))
+                self.x("UPDATE events SET status='delivered', handled_ts=?, note='thread' WHERE id=?",
+                       (time.time(), e["id"]))
+            n += 1
+        return n
+
+    def take_deliveries(self, task_id):
+        """Pending follow-ups for a task (marks them consumed)."""
+        with self.tx():
+            rows = self.rows("SELECT d.id, e.sender, e.text, e.thread FROM deliveries d JOIN events e ON e.id=d.event_id "
+                             "WHERE d.task_id=? AND d.consumed=0 ORDER BY d.id", (task_id,))
+            for r in rows:
+                self.x("UPDATE deliveries SET consumed=1, consumed_ts=? WHERE id=?", (time.time(), r["id"]))
+        return rows
+
+
+class _Tx:
+    def __init__(self, s):
+        self.s = s
+
+    def __enter__(self):
+        self.s.lock.acquire()
+        self.s.c.execute("BEGIN IMMEDIATE")
+        return self.s
+
+    def __exit__(self, et, ev, tb):
+        try:
+            self.s.c.execute("ROLLBACK" if et else "COMMIT")
+            self.s.version += 1
+        finally:
+            self.s.lock.release()
+        return False

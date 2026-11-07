@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Fake `claude -p` for the smoke test: Router turns user messages into a dispatch and relays reports;
+a worker writes REPORT.md and finishes as ready."""
+import json, re, sys
+a = sys.argv
+prompt = a[a.index("-p") + 1]
+model = a[a.index("--model") + 1]
+if "New events" in prompt:  # Router
+    out = []
+    for line in prompt.split("New events", 1)[1].splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            e = json.loads(line)
+            if e["kind"] == "user":
+                out.append({"id": e["id"], "action": "dispatch", "title": "smoke task", "spec": e["text"], "model": "sonnet",
+                            "reply": "收到，已派给 worker。"})
+            else:
+                out.append({"id": e["id"], "action": "reply", "reply": "Thought: relay\n任务完成，可以验收。"})
+    result = json.dumps(out, ensure_ascii=False)
+else:  # Worker (tools allowed, runs in its workspace)
+    open("REPORT.md", "w").write("# Smoke report\nall good\n")
+    result = 'Did the work.\n{"state": "ready", "summary": "smoke done", "attention": ""}'
+print(json.dumps({"result": result, "usage": {"input_tokens": 10, "output_tokens": 5}, "session_id": "s1", "total_cost_usd": 0}))

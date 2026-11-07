@@ -1,0 +1,173 @@
+"""Starting workers. In the cluster each task is one Kubernetes Job (own pod, own workspace, only the
+Claude token); locally (tests, smoke runs) it is a subprocess. The hub calls reconcile() every round."""
+import json
+import os
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+NS = os.environ.get("AGENTS_NAMESPACE", "agents")
+IMAGE = os.environ.get("AGENTS_IMAGE", "ghcr.io/yimin12/homelab-agents:main")
+HUB_URL = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
+DEADLINE = int(os.environ.get("WORKER_DEADLINE_SECONDS", str(4 * 3600)))
+
+
+def job_name(task_id):
+    return f"task-{task_id}"
+
+
+def render_job(task_id, model="sonnet", image=IMAGE, hub=HUB_URL, deadline=DEADLINE):
+    """The Job a task runs in. Isolation (D11): no service account token, non-root, read-only root fs
+    except the workspace and home, resource limits, a hard deadline, cleaned up an hour after it ends.
+    The only credentials are the Claude token and the worker's token for the hub API."""
+    env = [
+        {"name": "TASK_ID", "value": str(task_id)},
+        {"name": "HUB_URL", "value": hub},
+        {"name": "WORKER_MODEL", "value": model if model in ("sonnet", "opus", "haiku") else "sonnet"},
+        {"name": "HOME", "value": "/home/agent"},
+        {"name": "CLAUDE_CODE_OAUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "claude", "key": "CLAUDE_CODE_OAUTH_TOKEN"}}},
+        {"name": "WORKER_TOKEN", "valueFrom": {"secretKeyRef": {"name": "internal", "key": "WORKER_TOKEN"}}},
+    ]
+    return {
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": job_name(task_id), "namespace": NS,
+                     "labels": {"app": "agents-worker", "agents/task": str(task_id)}},
+        "spec": {
+            "backoffLimit": 0, "activeDeadlineSeconds": deadline, "ttlSecondsAfterFinished": 3600,
+            "template": {
+                "metadata": {"labels": {"app": "agents-worker", "agents/task": str(task_id)}},
+                "spec": {
+                    "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
+                    "serviceAccountName": "agents-worker",
+                    "imagePullSecrets": [{"name": "ghcr-pull"}],
+                    "nodeSelector": {"kubernetes.io/arch": "amd64"},
+                    "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
+                                        "fsGroup": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
+                    "containers": [{
+                        "name": "worker", "image": image, "command": ["python3", "-m", "agents.worker"],
+                        "workingDir": "/work", "env": env,
+                        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                            "capabilities": {"drop": ["ALL"]}},
+                        "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+                                      "limits": {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "4Gi"}},
+                        "volumeMounts": [{"name": "work", "mountPath": "/work"}, {"name": "home", "mountPath": "/home/agent"},
+                                         {"name": "tmp", "mountPath": "/tmp"}],
+                    }],
+                    "volumes": [{"name": "work", "emptyDir": {"sizeLimit": "3Gi"}},
+                                {"name": "home", "emptyDir": {"sizeLimit": "512Mi"}},
+                                {"name": "tmp", "emptyDir": {"sizeLimit": "512Mi"}}],
+                },
+            },
+        },
+    }
+
+
+class K8sLauncher:
+    """Creates Jobs through the API server with the hub's ServiceAccount (Role: batch/jobs, pods, pods/log)."""
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+    def __init__(self):
+        self.base = f"https://{os.environ.get('KUBERNETES_SERVICE_HOST', 'kubernetes.default.svc')}:" \
+                    f"{os.environ.get('KUBERNETES_SERVICE_PORT', '443')}"
+        self.ctx = ssl.create_default_context(cafile=f"{self.SA}/ca.crt")
+        self.image = self.own_image() or IMAGE
+
+    def own_image(self):
+        """Workers run the hub's own image, so a deploy updates both together."""
+        pod = os.environ.get("POD_NAME")
+        if not pod:
+            return None
+        code, j = self._req("GET", f"/api/v1/namespaces/{NS}/pods/{pod}")
+        cs = (j.get("spec") or {}).get("containers") or [{}]
+        return cs[0].get("image") if code == 200 else None
+
+    def _req(self, method, path, body=None):
+        token = open(f"{self.SA}/token").read().strip()  # re-read: projected tokens rotate
+        req = urllib.request.Request(self.base + path, method=method, data=json.dumps(body).encode() if body else None,
+                                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=self.ctx) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as err:
+            return err.code, {}
+
+    def start(self, task):
+        code, _ = self._req("POST", f"/apis/batch/v1/namespaces/{NS}/jobs", render_job(task["id"], task["model"], image=self.image))
+        if code == 409:  # already exists (hub restarted between create and record)
+            return job_name(task["id"])
+        if code >= 300:
+            raise RuntimeError(f"job create failed: HTTP {code}")
+        return job_name(task["id"])
+
+    def status(self, name):
+        """running | succeeded | failed | gone"""
+        code, j = self._req("GET", f"/apis/batch/v1/namespaces/{NS}/jobs/{name}")
+        if code == 404:
+            return "gone"
+        st = j.get("status", {})
+        if st.get("succeeded"):
+            return "succeeded"
+        if st.get("failed") or any(c.get("type") == "Failed" and c.get("status") == "True" for c in st.get("conditions", [])):
+            return "failed"
+        return "running"
+
+    def stop(self, name):
+        self._req("DELETE", f"/apis/batch/v1/namespaces/{NS}/jobs/{name}?propagationPolicy=Background")
+
+
+class LocalLauncher:
+    """Subprocess per task (tests and local smoke runs)."""
+
+    def __init__(self, hub=None):
+        self.procs = {}
+        self.hub = hub
+
+    def start(self, task):
+        env = dict(os.environ, TASK_ID=str(task["id"]), HUB_URL=self.hub or HUB_URL, WORKER_MODEL=task["model"] or "sonnet")
+        work = os.path.join(os.environ.get("LOCAL_WORK", "/tmp/agents-work"), str(task["id"]))
+        os.makedirs(work, exist_ok=True)
+        p = subprocess.Popen([sys.executable, "-m", "agents.worker"], env=env, cwd=work,
+                             stdout=subprocess.DEVNULL, stderr=open(os.path.join(work, "worker.err"), "a"))
+        name = job_name(task["id"])
+        self.procs[name] = p
+        return name
+
+    def status(self, name):
+        p = self.procs.get(name)
+        if not p:
+            return "gone"
+        rc = p.poll()
+        return "running" if rc is None else ("succeeded" if rc == 0 else "failed")
+
+    def stop(self, name):
+        p = self.procs.get(name)
+        if p and p.poll() is None:
+            p.terminate()
+
+
+def reconcile(store, launcher):
+    """Start queued tasks up to MAX_WORKERS; mark tasks whose worker ended without a final state."""
+    running = store.rows("SELECT * FROM tasks WHERE status='running'")
+    for t in running:
+        st = launcher.status(t["job"]) if t["job"] else "gone"
+        if st in ("failed", "gone") or (st == "succeeded" and t["state"] not in ("ready", "failed", "dropped", "blocked", "waiting")):
+            store.save_task(t["id"], status="failed", state="failed", attention=f"worker ended ({st}) without a result")
+            store.log_step(t["id"], "hub", "worker-ended", st)
+            store.post_event(f"task:{t['id']}", "hub", "report", f"task {t['id']} failed: worker ended ({st}) without a result")
+        elif st == "succeeded":
+            store.save_task(t["id"], status="done")
+    slots = MAX_WORKERS - len(store.rows("SELECT id FROM tasks WHERE status='running'"))
+    for t in store.rows("SELECT * FROM tasks WHERE status='queued' ORDER BY id LIMIT ?", (max(0, slots),)):
+        try:
+            name = launcher.start(t)
+        except Exception as err:  # noqa: BLE001 - report and keep the hub alive
+            store.log_step(t["id"], "hub", "start-failed", str(err)[:300])
+            continue
+        store.save_task(t["id"], status="running", job=name)
+        store.x("INSERT INTO jobs(ts,task_id,name,status,started) VALUES(?,?,?,?,?)",
+                (time.time(), t["id"], name, "running", time.time()))
+        store.log_step(t["id"], "hub", "start", name)

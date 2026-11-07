@@ -1,0 +1,53 @@
+# The hub (Router + state + Slack), synced by Argo CD. Namespace, PVC, ServiceAccounts, RBAC, network
+# policies and Secrets live in the homelab repo (k3s/platform/85-agents.yaml, develop.md 24).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hub}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}  # one writer for the SQLite file
+  revisionHistoryLimit: 5
+  selector: {matchLabels: {app: agents-hub}}
+  template:
+    metadata: {labels: {app: agents-hub}}
+    spec:
+      serviceAccountName: agents-hub
+      enableServiceLinks: false
+      imagePullSecrets: [{name: ghcr-pull}]
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      nodeSelector: {kubernetes.io/arch: amd64}
+      containers:
+        - name: hub
+          image: ghcr.io/yimin12/homelab-agents
+          ports: [{containerPort: 8080}]
+          env:
+            - {name: DATA_DIR, value: /data}
+            - {name: AGENTS_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
+            - {name: MAX_WORKERS, value: "3"}
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # workers reuse this pod's image
+          envFrom:
+            - secretRef: {name: claude}
+            - secretRef: {name: internal}
+            - secretRef: {name: slack, optional: true}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 3, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 15, periodSeconds: 30}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: home, mountPath: /home/agent}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: hub-data}}
+        - {name: home, emptyDir: {sizeLimit: 256Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: hub}
+spec:
+  selector: {app: agents-hub}
+  ports: [{port: 8080, targetPort: 8080}]
