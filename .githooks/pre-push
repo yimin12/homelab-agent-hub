@@ -7,14 +7,20 @@ zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ "$remote_ref" = "refs/heads/main" ] || continue
   [ "$local_sha" = "$zero" ] && continue
+  base=$remote_sha
+  if [ "$base" != "$zero" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+    # The remote tip is not here (force push without a fetch): check everything, never skip.
+    echo "pre-push: $base is not available locally; reviewing the whole tree"
+    base=$zero
+  fi
   # Pushes that only touch deploy/ (image bumps) need no CI.
-  if [ "$remote_sha" != "$zero" ] && [ -z "$(git diff --name-only "$remote_sha" "$local_sha" -- . ':!deploy')" ]; then
+  if [ "$base" != "$zero" ] && [ -z "$(git diff --name-only "$base" "$local_sha" -- . ':!deploy')" ]; then
     continue
   fi
   echo "pre-push: running CI for $remote_ref"
   scripts/ci.sh </dev/null
   echo "pre-push: Claude review"
-  if ! scripts/review.sh "$remote_sha" "$local_sha" </dev/null; then
+  if ! scripts/review.sh "$base" "$local_sha" </dev/null; then
     echo "pre-push: review blocked the push (see above)" >&2
     exit 1
   fi

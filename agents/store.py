@@ -124,14 +124,21 @@ class Store:
             n += 1
         return n
 
-    def take_deliveries(self, task_id):
-        """Pending follow-ups for a task (marks them consumed)."""
+    def pending_deliveries(self, task_id, after=0):
+        """Follow-ups for a task not yet acknowledged, with delivery id > after. Reading does not consume
+        them: if the answer to the worker is lost, the next read returns them again."""
+        return self.rows("SELECT d.id, e.sender, e.text, e.thread FROM deliveries d JOIN events e ON e.id=d.event_id "
+                         "WHERE d.task_id=? AND d.consumed=0 AND d.id>? ORDER BY d.id", (task_id, int(after or 0)))
+
+    def ack_deliveries(self, task_id, ids):
+        """The worker processed these follow-ups (they were in a model call that succeeded)."""
+        ids = [int(i) for i in ids or [] if str(i).isascii() and str(i).isdigit()][:500]
+        n = 0
         with self.tx():
-            rows = self.rows("SELECT d.id, e.sender, e.text, e.thread FROM deliveries d JOIN events e ON e.id=d.event_id "
-                             "WHERE d.task_id=? AND d.consumed=0 ORDER BY d.id", (task_id,))
-            for r in rows:
-                self.x("UPDATE deliveries SET consumed=1, consumed_ts=? WHERE id=?", (time.time(), r["id"]))
-        return rows
+            for i in ids:
+                n += self.x("UPDATE deliveries SET consumed=1, consumed_ts=? WHERE id=? AND task_id=? AND consumed=0",
+                            (time.time(), i, task_id)).rowcount
+        return n
 
 
 class _Tx:

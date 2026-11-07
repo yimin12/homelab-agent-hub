@@ -38,9 +38,19 @@ def api(method, token, payload=None, form=False):
 
 # --- events ---------------------------------------------------------------------------------------
 
-def to_event(envelope, bot_user=None):
-    """Socket Mode envelope -> (thread, sender, text, meta) for a message a person wrote, else None."""
-    if envelope.get("type") != "events_api":
+def is_external(envelope, team=None):
+    """Slack Connect: the author belongs to another workspace (user_team differs from ours)."""
+    payload = envelope.get("payload") or {}
+    ev = payload.get("event") or {}
+    ours = payload.get("team_id") or team
+    theirs = ev.get("user_team")
+    return bool(theirs and ours and theirs != ours)
+
+
+def to_event(envelope, bot_user=None, team=None):
+    """Socket Mode envelope -> (thread, sender, text, meta) for a message a person of our workspace wrote,
+    else None."""
+    if envelope.get("type") != "events_api" or is_external(envelope, team):
         return None
     ev = (envelope.get("payload") or {}).get("event") or {}
     # Only `message` events. An @mention in a channel also arrives as message.channels with the same ts, so
@@ -57,7 +67,7 @@ def to_event(envelope, bot_user=None):
     if bot_user:
         text = text.replace(f"<@{bot_user}>", "").strip()
     return (f"slack:{channel}:{root}", f"slack:{ev.get('user')}", text,
-            {"channel": channel, "ts": ts, "thread_ts": root, "channel_type": ev.get("channel_type"),
+            {"channel": channel, "ts": ts, "thread_ts": root, "channel_type": ev.get("channel_type"), "user": ev.get("user"),
              "retry_attempt": int(envelope.get("retry_attempt") or 0)})
 
 
@@ -147,7 +157,7 @@ class Reader:
 class SocketMode:
     def __init__(self, app_token, bot_token, on_event, log=print):
         self.app_token, self.bot_token, self.on_event, self.log = app_token, bot_token, on_event, log
-        self.bot_user = None
+        self.bot_user = self.team = None
         self.lock = threading.Lock()
 
     def _connect(self):
@@ -198,7 +208,10 @@ class SocketMode:
             env = json.loads(payload)
             if env.get("type") == "disconnect":
                 return
-            ev = to_event(env, self.bot_user)
+            if env.get("type") == "events_api" and is_external(env, self.team):
+                user = ((env.get("payload") or {}).get("event") or {}).get("user")
+                self.log(f"slack: ignored a message from external (Slack Connect) user {user}")
+            ev = to_event(env, self.bot_user, self.team)
             if ev:
                 self.on_event(*ev)  # stored first: if this raises we do not ack, and Slack retries
             if env.get("envelope_id"):
@@ -206,7 +219,8 @@ class SocketMode:
 
     def run_forever(self):
         try:
-            self.bot_user = api("auth.test", self.bot_token, {}).get("user_id")
+            me = api("auth.test", self.bot_token, {})
+            self.bot_user, self.team = me.get("user_id"), me.get("team_id")
         except Exception as err:  # noqa: BLE001
             self.log("slack auth.test failed:", type(err).__name__)
         backoff = 2

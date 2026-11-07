@@ -78,10 +78,36 @@ def read_report():
         return ""
 
 
-def checkpoint(step, verdict, note=""):
+def checkpoint(step, verdict, note="", ack=()):
+    """ack: delivery ids of follow-ups that were in a model call that succeeded; the hub only marks
+    follow-ups consumed when they are acknowledged here."""
     hub("POST", f"/api/internal/tasks/{TASK}/checkpoint", {
         "step": step, "state": verdict.get("state", "progress"), "summary": (verdict.get("summary") or "")[:600],
-        "attention": (verdict.get("attention") or "")[:600], "report": read_report(), "note": note[:500]})
+        "attention": (verdict.get("attention") or "")[:600], "report": read_report(), "note": note[:500],
+        "ack": list(ack)})
+
+
+class Inbox:
+    """Follow-ups for this task. Reads with after=<last id seen>, so a retried read never repeats a
+    message, and nothing is lost if a response goes missing (the hub keeps them until acknowledged)."""
+
+    def __init__(self, first=()):
+        self.last, self.unacked = 0, []
+        self.add(first)
+
+    def add(self, rows):
+        rows = [r for r in rows or [] if int(r.get("id") or 0) > self.last]
+        for r in rows:
+            self.last = max(self.last, int(r["id"]))
+            self.unacked.append(int(r["id"]))
+        return rows
+
+    def fetch(self):
+        return self.add(hub("GET", f"/api/internal/tasks/{TASK}/followups?after={self.last}").get("followups", []))
+
+    def take_ack(self):
+        ids, self.unacked = self.unacked, []
+        return ids
 
 
 def parse(text):
@@ -106,7 +132,8 @@ def _text(v):
 
 def main():
     t = hub("GET", f"/api/internal/tasks/{TASK}")
-    task, follow = t["task"], t.get("followups", [])
+    task, inbox = t["task"], Inbox()
+    follow = inbox.add(t.get("followups", []))
     prompt = f"Task #{task['id']}: {task['title']}\n\nSpecification:\n{task['spec']}"
     if follow:
         prompt += "\n\nMessages on this task so far:\n" + untrusted(follow)
@@ -123,7 +150,7 @@ def main():
             continue
         session = r["session"] or session
         v = parse(r["text"])
-        checkpoint(step, v, f"{r['tokens']} tokens, {r['latency']:.0f}s")
+        checkpoint(step, v, f"{r['tokens']} tokens, {r['latency']:.0f}s", ack=inbox.take_ack())
         if v["state"] in ("ready", "failed", "dropped", "blocked"):
             return 0
         if v["state"] == "waiting":
@@ -132,14 +159,14 @@ def main():
             follow = []
             while time.time() < end and not follow:
                 time.sleep(POLL)
-                follow = hub("GET", f"/api/internal/tasks/{TASK}/followups").get("followups", [])
+                follow = inbox.fetch()
             if not follow:
                 checkpoint(step, {"state": "dropped", "summary": v.get("summary", ""),
                                   "attention": "no answer within the waiting time"}, "wait-timeout")
                 return 0
             prompt = "New messages on this task:\n" + untrusted(follow) + "\nContinue the task."
         else:
-            follow = hub("GET", f"/api/internal/tasks/{TASK}/followups").get("followups", [])
+            follow = inbox.fetch()
             prompt = ("New messages on this task:\n" + untrusted(follow) + "\n" if follow else "") + \
                 "Continue the task from where you stopped."
     checkpoint(MAX_STEPS, {"state": "blocked", "summary": "step limit reached",

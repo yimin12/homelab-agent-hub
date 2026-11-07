@@ -12,9 +12,9 @@ HTTP (internal only, port 8080):
   GET  /api/snapshot                                 tasks + outbox + counts in one answer
   GET  /api/stream                                   SSE: event "agents" with a snapshot on every change
   For a worker (header X-Worker-Token = HMAC(WORKER_SECRET, task id): valid for that one task only):
-  GET  /api/internal/tasks/<id>                      task + pending follow-ups
-  GET  /api/internal/tasks/<id>/followups
-  POST /api/internal/tasks/<id>/checkpoint           state, summary, attention, report, step
+  GET  /api/internal/tasks/<id>                      task + unacknowledged follow-ups
+  GET  /api/internal/tasks/<id>/followups?after=N    unacknowledged follow-ups with delivery id > N
+  POST /api/internal/tasks/<id>/checkpoint           state, summary, attention, report, step, ack=[ids]
   For the watchdog (header X-Watchdog-Token = WATCHDOG_TOKEN):
   GET  /api/internal/overview                        active tasks with recent steps (watchdog input)
   POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog
@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 
 from . import channels, launcher as launchers, router
 from .llm import FatalLLMError
@@ -39,6 +40,7 @@ DATA = os.environ.get("DATA_DIR", "/data")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
 WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
+DENIED = "抱歉，你没有权限使用这个 agent 系统。Sorry, you are not authorised to use this agent system."
 SLACK_MAX_ATTEMPTS = 8  # with backoff 5s·2^n that is about 20 minutes before a message counts as failed
 REPORTS = os.path.join(DATA, "reports")
 
@@ -48,8 +50,9 @@ def log(*a):
 
 
 class Hub:
-    def __init__(self, store, launcher, slack=None, llm=None):
+    def __init__(self, store, launcher, slack=None, llm=None, allowed=None):
         self.store, self.launcher, self.slack = store, launcher, slack
+        self.allowed = allowed  # Slack user ids allowed to talk to the agents; None = everyone in the workspace
         self.llm = llm
         self.router_pause_until = 0
         self.router_failures = 0
@@ -126,6 +129,12 @@ class Hub:
             if not self.store.first_seen(dedupe_key(meta)):
                 log("slack: duplicate dropped", f"(retry {meta.get('retry_attempt', 0)})")
                 return None
+            user = meta.get("user") or sender.split(":", 1)[-1]
+            if self.allowed is not None and user not in self.allowed:
+                log(f"slack: message from user {user} ignored (not in SLACK_ALLOWED_USERS)")
+                if self.store.first_seen(f"denied:{user}:{time.strftime('%Y-%m-%d')}"):  # at most once a day
+                    self.store.add_outbox(DENIED, thread, sender="hub")
+                return None
             return self.store.post_event(thread, sender, "user", text, meta)
 
     # -- checkpoints from workers ------------------------------------------------------------------
@@ -133,6 +142,8 @@ class Hub:
         t = self.store.one("SELECT * FROM tasks WHERE id=?", (tid,))
         if not t:
             return None
+        if isinstance(body.get("ack"), list):
+            self.store.ack_deliveries(tid, body["ack"])
         state = body.get("state") if body.get("state") in STATES else "progress"
         summary = channels.clean(_s(body.get("summary")), limit=400)[:600]
         attention = _s(body.get("attention")).strip()[:600]
@@ -324,9 +335,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not t:
                 return self.send(404, {"error": "not found"})
             if method == "GET" and len(p) == 2:
-                return self.send(200, {"task": t, "followups": s.take_deliveries(tid)})
+                return self.send(200, {"task": t, "followups": s.pending_deliveries(tid)})
             if method == "GET" and p[2:] == ["followups"]:
-                return self.send(200, {"followups": s.take_deliveries(tid)})
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                after = (q.get("after") or ["0"])[0]
+                after = int(after) if after.isascii() and after.isdigit() and len(after) < 12 else 0
+                return self.send(200, {"followups": s.pending_deliveries(tid, after)})
             if method == "POST" and p[2:] == ["checkpoint"]:
                 return self.send(200, HUB.checkpoint(tid, self.body()))
         return self.send(404, {"error": "not found"})
@@ -345,8 +359,13 @@ def build(store_path=None, launcher=None, llm=None):
     bot, app = os.environ.get("SLACK_BOT_TOKEN"), os.environ.get("SLACK_APP_TOKEN")
     if launcher is None:
         launcher = launchers.LocalLauncher() if os.environ.get("LAUNCHER") == "local" else launchers.K8sLauncher()
-    HUB = Hub(store, launcher, llm=llm)
+    allowed = {u.strip() for u in os.environ.get("SLACK_ALLOWED_USERS", "").split(",") if u.strip()} or None
+    HUB = Hub(store, launcher, llm=llm, allowed=allowed)
     if bot and app:
+        if allowed is None:
+            log("WARNING: SLACK_ALLOWED_USERS is not set: every member of the Slack workspace can start tasks")
+        else:
+            log(f"slack: {len(allowed)} allowed user(s)")
         from .slack import SocketMode
         slack = SocketMode(app, bot, HUB.slack_event, log=log)
         HUB.slack = slack

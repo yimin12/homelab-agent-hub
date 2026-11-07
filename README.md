@@ -26,6 +26,15 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 | D10 watchdog outside the system, report only | `agents/watchdog.py`, `deploy/watchdog.yaml` |
 | D11 third-party text tagged `<untrusted>`, worker isolation by pod, not by regex | `worker.untrusted`, `launcher.render_job` |
 
+## Who can talk to it (Slack)
+
+- `SLACK_ALLOWED_USERS` in `deploy/config.yaml` (ConfigMap `agents-config`): comma-separated Slack user ids.
+  When set, only those users' messages become events; anyone else gets one polite "not authorised"
+  reply per day and is logged with their user id. When empty, every member of the workspace can start
+  tasks (workers run with `--dangerously-skip-permissions`), and the hub logs a warning at startup.
+- Messages from other workspaces (Slack Connect, `user_team` ≠ our team) are always ignored.
+- The dashboard is reached only through the dashboard's own login.
+
 ## Phase 1 limits
 
 - A task ends when its worker exits: ready, failed, dropped, blocked, or out of steps (8). A finished

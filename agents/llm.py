@@ -51,6 +51,8 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
         out = p.stdout.strip()
         try:
             d = json.loads(out.splitlines()[-1]) if out else {}
+            if not isinstance(d, dict):  # valid JSON but not the result object: no usable answer
+                err, d = f"unexpected CLI output: {out[-200:]}", {}
         except ValueError:
             err = (out + p.stderr)[-400:] or f"rc={p.returncode}"
         if not d and not err:

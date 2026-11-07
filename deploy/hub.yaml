@@ -26,6 +26,7 @@ spec:
             - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
             - {name: MAX_WORKERS, value: "3"}
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # workers reuse this pod's image
+            - {name: SLACK_ALLOWED_USERS, valueFrom: {configMapKeyRef: {name: agents-config, key: SLACK_ALLOWED_USERS, optional: true}}}
           envFrom:
             - secretRef: {name: claude}
             - secretRef: {name: internal}
