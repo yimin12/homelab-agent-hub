@@ -9,6 +9,7 @@ HTTP (internal only, port 8080):
   GET  /api/tasks/<id>                               task, recent steps
   GET  /api/tasks/<id>/report                        the worker's REPORT.md
   GET  /api/outbox                                   messages for people (newest first)
+  GET  /api/snapshot                                 tasks + outbox + counts in one answer
   GET  /api/stream                                   SSE: event "agents" with a snapshot on every change
   For workers and the watchdog (header X-Worker-Token = WORKER_TOKEN):
   GET  /api/internal/tasks/<id>                      task + pending follow-ups
@@ -193,6 +194,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "event": eid})
         if method != "GET":
             return self.send(405, {"error": "method"})
+        if p == ["snapshot"]:
+            return self.send(200, HUB.snapshot())
         if p == ["tasks"]:
             return self.send(200, HUB.snapshot()["tasks"])
         if len(p) == 2 and p[0] == "tasks" and p[1].isdigit():

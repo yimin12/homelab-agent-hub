@@ -209,6 +209,8 @@ class Http(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/tasks", headers={"X-Agents-Token": "wrong"})[0], 401)
         self.assertEqual(self.req("GET", "/api/internal/overview", headers={"X-Agents-Token": "dash-secret"})[0], 401)
         self.assertEqual(self.req("GET", "/api/tasks", headers={"X-Agents-Token": "dash-secret"})[0], 200)
+        code, body = self.req("GET", "/api/snapshot", headers={"X-Agents-Token": "dash-secret"})
+        self.assertEqual((code, sorted(json.loads(body))[:3]), (200, ["at", "counts", "ok"]))
 
     def test_message_and_checkpoint(self):
         d = {"X-Agents-Token": "dash-secret", "X-Agents-User": "demo-user"}
