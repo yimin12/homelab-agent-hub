@@ -6,4 +6,4 @@ namespace: agents
 resources: [config.yaml, hub.yaml, watchdog.yaml]
 images:
   - name: ghcr.io/yimin12/homelab-agents
-    newTag: sha-ce7d50fa33e95b2c42c08315306dbd9bbe8c2fe8
+    newTag: sha-caa73f8bd1b91ee47e0a9d26e7173b0405673c68
