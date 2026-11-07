@@ -60,20 +60,25 @@ On the executor host, configure its credentials and run `mac-executor/install.sh
 
 ## Speculative execution (phase 2, D6)
 
-The hub polls new issues in `SPECULATIVE_REPOS` every 5 minutes with the GitHub token (Secret `github`,
-hub only). Gate: issues newer than the first poll, not PRs, not bots, opened by the owner, a member or a
-collaborator (star-monitor is public). `SPECULATIVE_MODE` (`deploy/config.yaml`): `observe` records what
-it would take (dashboard), `on` starts a speculative task. The worker gets a tarball of the default branch
-from the hub (it never sees the token), and the harness requires: baseline tests pass; the change adds a
-test and a fix; the new test fails without the fix and everything passes with it; ≤5 files, ≤200 lines,
-nothing under `.github/`, `.githooks/`, `deploy/`, `terraform/`. Only then the hub re-checks against
-GitHub's own copy and opens a DRAFT PR (branch `agents/issue-N-tT`, the sandbox's test output in the
-body) and the Router announces it in #agents. The hub re-checks size and paths, not the tests: the proof
-runs in the worker pod, so it guards against mistakes, not against a manipulated worker. Review and run
-the tests before marking a PR ready. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
+Everything happens on Forgejo (`git.dev.example.com`, the primary for these repos since 2026-11-07); the
+hub never writes to GitHub, which is only a push mirror and deletes branches made there. The hub polls
+new issues in `SPECULATIVE_REPOS` every 5 minutes as the bot user `agents-bot` (Secret `forgejo`, key
+`FORGEJO_TOKEN`, hub only; made by homelab `scripts/setup_agents_forgejo.py`). Gate: issues newer than
+the first poll, not PRs, not bots (`agents-bot`, `renovate`), opened by the owner or a repo collaborator
+(Forgejo has no author_association, so the hub asks the collaborators API). `SPECULATIVE_MODE`
+(`deploy/config.yaml`): `observe` records what it would take (dashboard), `on` starts a speculative task.
+The worker gets a tarball of the default branch from the hub (it never sees the token), and the harness
+requires: baseline tests pass; the change adds a test and a fix; the new test fails without the fix and
+everything passes with it; ≤5 files, ≤200 lines, nothing under `.github/`, `.githooks/`, `deploy/`,
+`terraform/`. Only then the hub re-checks against Forgejo's copy and makes one commit on a new branch
+`agents/issue-N-tT` (contents API; every update carries the file's sha at the base commit, so a moved
+branch makes Forgejo refuse instead of silently reverting someone's change) and opens a `WIP:` pull
+request (Forgejo's draft marker) with the sandbox's test output, and the Router announces it in
+#agents. The hub re-checks size and paths, not the tests: the proof runs in the worker pod, so it
+guards against mistakes, not against a manipulated worker. Review and run the tests before removing
+`WIP:`. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
 repo are in `agents/github.py`; the worker image has python3 and git only, so star-monitor (`go test`)
 cannot pass the baseline and is always dropped.
-The hub reads the token's expiry from GitHub's answers and, from 14 days before, says so once a day on the dashboard and in #agents.
 
 ## Phase 1 limits
 
@@ -108,5 +113,5 @@ merge on GitHub; speculative execution needs Forgejo support in the hub before i
 | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `save_agents_claude_token.py` (from `claude setup-token`) |
 | `slack` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | `save_agents_slack.py` (app from `slack-app-manifest.yaml`) |
 | Hub, workers, watchdog and executor | Configure separate credentials appropriate to each role. | Provision credentials for the target deployment. |
-| `github` | `GITHUB_TOKEN` (fine-grained: the 4 repos; Issues read, Contents and Pull requests read/write) | `save_agents_github.py` |
+| `forgejo` | `FORGEJO_TOKEN` (bot `agents-bot` on git.dev.example.com: write collaborator on the 4 repos; scopes write:repository, read:issue, read:user) | `setup_agents_forgejo.py` |
 | `ghcr-pull` | image pull | `save_ghcr_pull.py --namespace agents` |

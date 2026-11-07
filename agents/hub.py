@@ -32,7 +32,7 @@ HTTP (internal only, port 8080):
   POST /api/executor/jobs/<id>/result                {"lease", "ok", "exit_status", "result", "error"}
   Requests that came through the gateway (it sets X-Agents-Via: gateway) reach nothing else.
 
-Background loop (every second): Router round -> start/reap workers -> executor leases -> GitHub issues
+Background loop (every second): Router round -> start/reap workers -> executor leases -> Forgejo issues
 (D6, every few minutes) -> post outbox to Slack.
 """
 import http.server
@@ -56,7 +56,7 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
 WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
 EXECUTOR_TOKEN = os.environ.get("EXECUTOR_TOKEN", "")
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+FORGEJO_TOKEN = os.environ.get("FORGEJO_TOKEN", "")  # D6, bot user agents-bot on git.dev.example.com
 SPECULATIVE_MODE = os.environ.get("SPECULATIVE_MODE", "observe")  # off | observe | on
 SPECULATIVE_POLL = int(os.environ.get("SPECULATIVE_POLL_SECONDS", "300"))
 TOKEN_WARN_DAYS = 14
@@ -78,7 +78,7 @@ class Hub:
         self.llm = llm
         self.router_pause_until = 0
         self.router_failures = 0
-        self.gh = github.Client(GITHUB_TOKEN) if GITHUB_TOKEN else None
+        self.gh = github.Client(FORGEJO_TOKEN) if FORGEJO_TOKEN else None
         self.gh_next = 0
         # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
         n = router.release(store)
@@ -128,39 +128,17 @@ class Hub:
             return
         self.gh_next = time.time() + SPECULATIVE_POLL
         n = github.poll(self.store, self.gh, SPECULATIVE_MODE)
-        self.warn_token_expiry()
         if n and SLACK_NOTIFY_CHANNEL:
             for t in self.store.rows("SELECT id FROM tasks WHERE kind='speculative' AND origin_thread IS NULL"):
                 self.store.save_task(t["id"], origin_thread=f"slack:{SLACK_NOTIFY_CHANNEL}:")
         if n:
-            log(f"github: {n} new speculative task(s)")
-
-    def warn_token_expiry(self, now=None):
-        """The GitHub token expires (fine-grained tokens always do): say so once a day from 14 days before."""
-        now = now or time.time()
-        exp = self.gh.expires if self.gh else None
-        if not exp:
-            return None
-        days = int((exp - now) // 86400)
-        today = time.strftime("%Y-%m-%d", time.gmtime(now))
-        if days > TOKEN_WARN_DAYS or self.store.cfg("gh_expiry_warned") == today:
-            return None
-        self.store.set_cfg("gh_expiry_warned", today)
-        when = time.strftime("%Y-%m-%d", time.gmtime(exp))
-        text = (f"GitHub token for speculative execution expires {when} ({max(days, 0)} days). "
-                "Create a new fine-grained token for the same 4 repos and run "
-                "`python3 ~/project/homelab/scripts/save_agents_github.py`, then restart the hub."
-                if days >= 0 else f"GitHub token for speculative execution expired on {when}; speculative execution is stopped.")
-        for thread in ("dashboard",) + ((f"slack:{SLACK_NOTIFY_CHANNEL}:",) if SLACK_NOTIFY_CHANNEL else ()):
-            self.store.add_outbox(text, thread, sender="hub")
-        log(f"github: token expires {when}")
-        return text
+            log(f"forgejo: {n} new speculative task(s)")
 
     def propose(self, t, body):
         """A speculative worker's fix -> a draft PR, only if every threshold holds here too."""
         meta = json.loads(t.get("meta") or "{}")
         if t.get("kind") != "speculative" or not self.gh:
-            return 400, {"ok": False, "problems": ["not a speculative task, or GitHub is not configured"]}
+            return 400, {"ok": False, "problems": ["not a speculative task, or Forgejo is not configured"]}
         if meta.get("pr_url"):
             return 200, {"ok": True, "pr_url": meta["pr_url"], "duplicate": True}
         if not meta.get("base_sha"):

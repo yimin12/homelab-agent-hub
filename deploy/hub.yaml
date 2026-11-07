@@ -34,7 +34,7 @@ spec:
             - secretRef: {name: claude}
             - secretRef: {name: internal}
             - secretRef: {name: slack, optional: true}
-            - secretRef: {name: github, optional: true}   # GITHUB_TOKEN (D6), hub only: workers never get it
+            - secretRef: {name: forgejo, optional: true}  # FORGEJO_TOKEN (D6, bot agents-bot), hub only: workers never get it
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 3, periodSeconds: 10}
           livenessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 15, periodSeconds: 30}

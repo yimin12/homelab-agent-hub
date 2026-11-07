@@ -161,7 +161,7 @@ class LocalLauncher:
     def start(self, task):
         # Like a Job: the worker gets its own task token and none of the hub's secrets.
         env = {k: v for k, v in os.environ.items()
-               if k not in ("WORKER_SECRET", "WATCHDOG_TOKEN", "DASHBOARD_TOKEN", "EXECUTOR_TOKEN", "GITHUB_TOKEN")
+               if k not in ("WORKER_SECRET", "WATCHDOG_TOKEN", "DASHBOARD_TOKEN", "EXECUTOR_TOKEN", "GITHUB_TOKEN", "FORGEJO_TOKEN")
                and not k.startswith("SLACK_")}
         env.update(TASK_ID=str(task["id"]), HUB_URL=self.hub or HUB_URL, WORKER_MODEL=task["model"] or "sonnet",
                    WORKER_TOKEN=task_token(os.environ.get("WORKER_SECRET", ""), task["id"]))

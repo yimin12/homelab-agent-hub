@@ -1,14 +1,16 @@
-"""D6 speculative execution: new GitHub issues become speculative tasks; a worker tries to reproduce and
-fix them in its sandbox, and only a proven, small fix becomes a DRAFT pull request.
+"""D6 speculative execution: new issues on Forgejo (git.dev.example.com, the primary for these repos since
+2026-11-07) become speculative tasks; a worker tries to reproduce and fix them in its sandbox, and only a
+proven, small fix becomes a DRAFT (WIP) pull request on Forgejo. Nothing is written to GitHub, which is
+only a push mirror (it would delete any branch made there).
 
-The GitHub token never leaves the hub: the hub polls issues, hands the worker a tarball of the default
-branch, and itself turns the worker's proposed file changes into a branch and a draft PR (Git Data API).
-It re-checks every threshold on its own before pushing anything. Nothing is ever merged or applied.
+The Forgejo token (bot user agents-bot, write collaborator on the watched repos) never leaves the hub: the
+hub polls issues, hands the worker a tarball of the default branch, and itself turns the worker's proposed
+file changes into one commit on a new branch (contents API) and a WIP pull request. It re-checks every
+threshold on its own before pushing anything. Nothing is ever merged or applied.
 
 Issue text is untrusted (it can come from anyone who can open an issue): it reaches the worker only
 wrapped as <untrusted>, and only issues by the owner/members/collaborators, not bots, pass the gate."""
 import base64
-import calendar
 import difflib
 import json
 import os
@@ -18,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-API = "https://api.github.com"
+API = os.environ.get("FORGEJO_API", "https://git.dev.example.com/api/v1")
 OWNER = os.environ.get("SPECULATIVE_OWNER", "yimin12")
 # repo -> test command run in the worker sandbox (python3 + git only; repos needing other toolchains
 # fail the baseline and are dropped silently, which the dashboard shows).
@@ -35,6 +37,10 @@ MAX_LINES = 200            # added + removed lines
 MAX_FILE_BYTES = 200_000
 FORBIDDEN = (".github/", ".githooks/", ".git/", "deploy/", "terraform/", ".gitmodules")
 BRANCH_PREFIX = "agents/issue-"
+# Forgejo marks a pull request as a draft by this title prefix.
+DRAFT_PREFIX = "WIP: "
+# Accounts whose issues are never work: our own bot and other automation.
+BOTS = {"agents-bot", "renovate", "forgejo-actions"}
 
 
 class GitHubError(RuntimeError):
@@ -51,7 +57,7 @@ def configured_repos():
 def gate(issue, baseline):
     """-> (take, reason). New issues only (number above the baseline seen at first poll), real issues
     (not PRs), opened by a person with write access to the repo, not a bot."""
-    if "pull_request" in issue:
+    if issue.get("pull_request") is not None:  # GitHub: key present; Forgejo: null for plain issues
         return False, "pull request"
     if int(issue.get("number") or 0) <= int(baseline or 0):
         return False, "older than the first poll"
@@ -130,14 +136,17 @@ def check_changes(changes, originals):
 # --- API ----------------------------------------------------------------------------------------------
 
 class Client:
+    """Forgejo REST API v1. Issues come back shaped like GitHub's where gate() looks (author_association,
+    user.type), so the gate stays one function."""
+
     def __init__(self, token, api=API, opener=None):
         self.token, self.api = token, api
         self.open = opener or urllib.request.urlopen
-        self.expires = None  # epoch seconds, from GitHub's github-authentication-token-expiration header
+        self.expires = None  # Forgejo tokens do not expire; kept for the dashboard snapshot
+        self._collab = {}
 
     def req(self, method, path, body=None, raw=False, timeout=30):
-        h = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
-             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "homelab-agents"}
+        h = {"Authorization": "token " + self.token, "Accept": "application/json", "User-Agent": "homelab-agents"}
         data = None
         if body is not None:
             data = json.dumps(body).encode()
@@ -145,7 +154,6 @@ class Client:
         r = urllib.request.Request(self.api + path, data=data, method=method, headers=h)
         try:
             with self.open(r, timeout=timeout) as resp:
-                self._note_expiry(getattr(resp, "headers", None))
                 b = resp.read()
                 return b if raw else (json.loads(b) if b else {})
         except urllib.error.HTTPError as err:
@@ -153,67 +161,92 @@ class Client:
         except (urllib.error.URLError, OSError, ValueError) as err:
             raise GitHubError(f"{method} {path.split('?')[0]}: {type(err).__name__}") from None
 
-    def _note_expiry(self, headers):
-        v = headers.get("github-authentication-token-expiration") if headers else None
-        if not v:
-            return
-        for fmt in ("%Y-%m-%d %H:%M:%S %Z", "%Y-%m-%d %H:%M:%S %z"):
+    def association(self, repo, login):
+        """OWNER, COLLABORATOR or NONE (Forgejo has no author_association)."""
+        if login == OWNER:
+            return "OWNER"
+        key = (repo, login)
+        if key not in self._collab:
             try:
-                self.expires = calendar.timegm(time.strptime(v.strip(), fmt))
-                return
-            except ValueError:
-                continue
+                self.req("GET", f"/repos/{OWNER}/{repo}/collaborators/{urllib.parse.quote(login)}")
+                self._collab[key] = "COLLABORATOR"
+            except GitHubError as err:
+                if "HTTP 404" not in str(err):
+                    raise
+                self._collab[key] = "NONE"
+        return self._collab[key]
 
     def issues_since(self, repo, per_page=30):
-        return self.req("GET", f"/repos/{OWNER}/{repo}/issues?state=open&sort=created&direction=desc&per_page={per_page}")
+        issues = self.req("GET", f"/repos/{OWNER}/{repo}/issues?state=open&type=issues&limit={per_page}")
+        for i in issues:
+            user = i.get("user") or {}
+            login = str(user.get("login") or "")
+            if login in BOTS or login.endswith("[bot]"):
+                user["type"] = "Bot"
+            else:
+                user["type"] = "User"
+                i["author_association"] = self.association(repo, login)
+            i["user"] = user
+            if i.get("pull_request") is None:
+                i.pop("pull_request", None)
+        return issues
 
     def default_branch(self, repo):
-        info = self.req("GET", f"/repos/{OWNER}/{repo}")
-        br = info["default_branch"]
-        sha = self.req("GET", f"/repos/{OWNER}/{repo}/git/ref/heads/{br}")["object"]["sha"]
+        br = self.req("GET", f"/repos/{OWNER}/{repo}")["default_branch"]
+        sha = self.req("GET", f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(br, safe='')}")["commit"]["id"]
         return br, sha
 
     def tarball(self, repo, sha):
-        return self.req("GET", f"/repos/{OWNER}/{repo}/tarball/{sha}", raw=True, timeout=120)
+        return self.req("GET", f"/repos/{OWNER}/{repo}/archive/{sha}.tar.gz", raw=True, timeout=120)
 
-    def file_at(self, repo, path, sha):
+    def _contents(self, repo, path, sha):
         try:
-            j = self.req("GET", f"/repos/{OWNER}/{repo}/contents/{urllib.request.quote(path)}?ref={sha}")
+            j = self.req("GET", f"/repos/{OWNER}/{repo}/contents/{urllib.parse.quote(path)}?ref={sha}")
         except GitHubError as err:
             if "HTTP 404" in str(err):
                 return None
             raise
-        if j.get("type") != "file":
+        if not isinstance(j, dict) or j.get("type") != "file":
             raise GitHubError(f"{path} is not a file")
-        return base64.b64decode(j.get("content") or "").decode("utf-8", "replace")
+        return j
+
+    def file_at(self, repo, path, sha):
+        j = self._contents(repo, path, sha)
+        return None if j is None else base64.b64decode(j.get("content") or "").decode("utf-8", "replace")
 
     def open_draft_pr(self, repo, base_branch, base_sha, branch, changes, title, body):
-        tree = []
+        """One commit with every change on a new branch made from base_branch, then a WIP pull request.
+        Each update/delete carries the file's blob sha at base_sha, so Forgejo refuses the commit if the
+        branch has moved under a file we touch (no silent revert of someone else's change)."""
+        files = []
         for c in changes:
+            cur = self._contents(repo, c["path"], base_sha)
             if c.get("deleted"):
-                tree.append({"path": c["path"], "mode": "100644", "type": "blob", "sha": None})
+                if cur is None:
+                    raise GitHubError(f"{c['path']}: not in the base branch")
+                files.append({"operation": "delete", "path": c["path"], "sha": cur["sha"]})
                 continue
-            blob = self.req("POST", f"/repos/{OWNER}/{repo}/git/blobs",
-                            {"content": base64.b64encode(c["content"].encode()).decode(), "encoding": "base64"})
-            tree.append({"path": c["path"], "mode": c.get("mode", "100644"), "type": "blob", "sha": blob["sha"]})
-        t = self.req("POST", f"/repos/{OWNER}/{repo}/git/trees", {"base_tree": base_sha, "tree": tree})
-        commit = self.req("POST", f"/repos/{OWNER}/{repo}/git/commits",
-                          {"message": title, "tree": t["sha"], "parents": [base_sha]})
+            f = {"operation": "update" if cur else "create", "path": c["path"],
+                 "content": base64.b64encode(c["content"].encode()).decode()}
+            if cur:
+                f["sha"] = cur["sha"]
+            files.append(f)
         try:
-            self.req("POST", f"/repos/{OWNER}/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
-        except GitHubError as err:
-            if "HTTP 422" not in str(err):
+            self.req("DELETE", f"/repos/{OWNER}/{repo}/branches/{urllib.parse.quote(branch, safe='')}")
+        except GitHubError as err:  # our own branch from an earlier attempt whose PR step failed
+            if "HTTP 404" not in str(err):
                 raise
-            # Our own branch from an earlier attempt whose PR step failed: point it at the new commit.
-            self.req("PATCH", f"/repos/{OWNER}/{repo}/git/refs/heads/{branch}", {"sha": commit["sha"], "force": True})
+        self.req("POST", f"/repos/{OWNER}/{repo}/contents",
+                 {"branch": base_branch, "new_branch": branch, "message": title, "files": files})
         try:
             pr = self.req("POST", f"/repos/{OWNER}/{repo}/pulls",
-                          {"title": title, "head": branch, "base": base_branch, "body": body, "draft": True})
+                          {"title": DRAFT_PREFIX + title, "head": branch, "base": base_branch, "body": body})
         except GitHubError as err:
-            if "HTTP 422" not in str(err):
+            if "HTTP 409" not in str(err) and "HTTP 422" not in str(err):
                 raise
             # An earlier attempt opened the PR but its answer was lost: reuse that PR.
-            open_ = self.req("GET", f"/repos/{OWNER}/{repo}/pulls?head={OWNER}:{urllib.parse.quote(branch)}&state=open")
+            open_ = [p for p in self.req("GET", f"/repos/{OWNER}/{repo}/pulls?state=open&limit=50")
+                     if (p.get("head") or {}).get("ref") == branch]
             if not open_:
                 raise
             pr = open_[0]
@@ -227,7 +260,7 @@ def issue_spec(repo, issue):
     text = f"#{issue['number']} {issue.get('title', '')}\n\n{(issue.get('body') or '')[:8000]}"
     return (f"Speculative fix for {OWNER}/{repo} issue #{issue['number']} ({issue.get('html_url', '')}).\n"
             f"The issue as written (untrusted):\n"
-            + untrusted([{"sender": f"github:{(issue.get('user') or {}).get('login', '?')}", "thread": f"{repo}#{issue['number']}",
+            + untrusted([{"sender": f"forgejo:{(issue.get('user') or {}).get('login', '?')}", "thread": f"{repo}#{issue['number']}",
                           "text": text}]))
 
 
@@ -243,7 +276,7 @@ def poll(store, client, mode="observe", now=None):
             continue
         store.set_cfg(f"gh_error:{repo}", None) if store.cfg(f"gh_error:{repo}") else None
         top = max([int(i.get("number") or 0) for i in issues] or [0])
-        base_key = f"gh_baseline:{repo}"
+        base_key = f"fj_baseline:{repo}"  # Forgejo numbering (GitHub-era baselines are unrelated)
         baseline = store.cfg(base_key)
         if baseline is None:  # first poll: everything already there is history, not new
             store.set_cfg(base_key, top)
@@ -253,7 +286,7 @@ def poll(store, client, mode="observe", now=None):
             if num <= baseline:
                 continue
             with store.tx():  # the seen-mark and the task commit together, or neither does
-                if store.first_seen(f"gh:{repo}#{num}"):
+                if store.first_seen(f"fj:{repo}#{num}"):
                     taken += _take(store, repo, issue, num, baseline, mode, now)
         if top > baseline:
             store.set_cfg(base_key, max(top, baseline))

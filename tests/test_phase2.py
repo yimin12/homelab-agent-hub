@@ -452,7 +452,7 @@ class Speculative(unittest.TestCase):
         self.assertEqual(github.poll(s, gh, "on"), 0)  # never twice
         t = s.one("SELECT * FROM tasks")
         self.assertEqual((t["kind"], json.loads(t["meta"])["issue"]), ("speculative", 7))
-        self.assertIn("<untrusted source=\"github:yimin12\"", t["spec"])
+        self.assertIn("<untrusted source=\"forgejo:yimin12\"", t["spec"])
 
     def test_hub_proposal_checks_and_opens_draft_pr_once(self):
         s = store()
@@ -633,19 +633,19 @@ class ReviewNotes(unittest.TestCase):
         class P:
             def __init__(self, cmd, env, **kw):
                 seen.update(env)
-        os.environ.update(GITHUB_TOKEN="gh", SLACK_BOT_TOKEN="xoxb")
+        os.environ.update(GITHUB_TOKEN="gh", FORGEJO_TOKEN="fj", SLACK_BOT_TOKEN="xoxb")
         launcher.subprocess.Popen = P
         try:
             os.environ["LOCAL_WORK"] = tempfile.mkdtemp()
             launcher.LocalLauncher().start({"id": 9, "model": "sonnet"})
         finally:
             launcher.subprocess.Popen = real
-            for k in ("GITHUB_TOKEN", "SLACK_BOT_TOKEN"):
+            for k in ("GITHUB_TOKEN", "FORGEJO_TOKEN", "SLACK_BOT_TOKEN"):
                 os.environ.pop(k, None)
-        for k in ("EXECUTOR_TOKEN", "GITHUB_TOKEN", "SLACK_BOT_TOKEN", "WORKER_SECRET"):
+        for k in ("EXECUTOR_TOKEN", "GITHUB_TOKEN", "FORGEJO_TOKEN", "SLACK_BOT_TOKEN", "WORKER_SECRET"):
             self.assertNotIn(k, seen)
 
-    def test_github_client_errors_and_pr_retry(self):
+    def test_forgejo_client_issues_commit_and_pr_retry(self):
         calls = []
 
         class Resp(io.BytesIO):
@@ -658,17 +658,43 @@ class ReviewNotes(unittest.TestCase):
                 return False
 
         def opener(req, timeout=None):
-            calls.append((req.get_method(), req.full_url.split("/repos/yimin12/r")[-1]))
-            path = calls[-1][1]
-            if path == "/git/refs" and req.get_method() == "POST":
-                raise urllib.error.HTTPError(req.full_url, 422, "exists", {}, None)
-            body = {"/git/blobs": {"sha": "b"}, "/git/trees": {"sha": "t"}, "/git/commits": {"sha": "c"},
-                    "/pulls": {"html_url": "https://x/pull/1"}}.get(path, {})
+            path = req.full_url.split("/repos/yimin12/r")[-1]
+            calls.append((req.get_method(), path, json.loads(req.data) if req.data else None))
+            m = req.get_method()
+            if path.startswith("/issues"):
+                body = [{"number": 2, "state": "open", "user": {"login": "yimin12"}, "pull_request": None},
+                        {"number": 3, "state": "open", "user": {"login": "stranger"}, "pull_request": None},
+                        {"number": 4, "state": "open", "user": {"login": "renovate"}, "pull_request": None}]
+            elif path.startswith("/collaborators/"):
+                raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
+            elif path.startswith("/contents/a.py"):
+                body = {"type": "file", "sha": "blob-a", "content": ""}
+            elif path.startswith("/contents/new.py"):
+                raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
+            elif path.startswith("/branches/") and m == "DELETE":
+                raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)
+            elif path == "/pulls" and m == "POST":
+                raise urllib.error.HTTPError(req.full_url, 409, "exists", {}, None)
+            elif path.startswith("/pulls?"):
+                body = [{"head": {"ref": "other"}, "html_url": "https://x/pull/9"},
+                        {"head": {"ref": "agents/issue-1-t1"}, "html_url": "https://x/pull/1"}]
+            else:
+                body = {}
             return Resp(json.dumps(body).encode())
         c = github.Client("tok", opener=opener)
-        url = c.open_draft_pr("r", "main", "base", "agents/issue-1-t1", [{"path": "a.py", "content": "x"}], "t", "b")
+        iss = {i["number"]: i for i in c.issues_since("r")}
+        self.assertEqual(github.gate(iss[2], 1), (True, "ok"))           # owner
+        self.assertIn("not owner", github.gate(iss[3], 1)[1])            # not a collaborator
+        self.assertEqual(github.gate(iss[4], 1)[1], "bot")               # renovate
+        self.assertNotIn("pull_request", iss[2])                         # Forgejo sends null for issues
+        url = c.open_draft_pr("r", "main", "base", "agents/issue-1-t1",
+                              [{"path": "a.py", "content": "x"}, {"path": "new.py", "content": "y"}], "t", "b")
         self.assertEqual(url, "https://x/pull/1")
-        self.assertIn(("PATCH", "/git/refs/heads/agents/issue-1-t1"), calls)
+        commit = next(b for m, p, b in calls if m == "POST" and p == "/contents")
+        self.assertEqual((commit["branch"], commit["new_branch"]), ("main", "agents/issue-1-t1"))
+        self.assertEqual([(f["operation"], f.get("sha")) for f in commit["files"]], [("update", "blob-a"), ("create", None)])
+        pr = next(b for m, p, b in calls if m == "POST" and p == "/pulls")
+        self.assertTrue(pr["title"].startswith("WIP: "))  # Forgejo's draft marker
 
         def down(req, timeout=None):
             raise urllib.error.URLError("dns")
@@ -721,26 +747,6 @@ class ReviewNotes2(unittest.TestCase):
         finally:
             github.issue_spec = real
         self.assertEqual(github.poll(s, gh, "on"), 1)  # not lost: the seen-mark was rolled back too
-
-
-class TokenExpiry(unittest.TestCase):
-    def test_header_parsed_and_warning_once_a_day(self):
-        class R:
-            headers = {"github-authentication-token-expiration": "2027-02-05 00:00:00 UTC"}
-            def read(self): return b"[]"
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-        c = github.Client("t", opener=lambda req, timeout: R())
-        c.issues_since("homelab-agents")
-        exp = c.expires
-        self.assertEqual(time.strftime("%Y-%m-%d", time.gmtime(exp)), "2027-02-05")
-        h = hub.build(os.path.join(tempfile.mkdtemp(), "x.db"), launcher=launcher.LocalLauncher(),
-                      llm=lambda *a, **k: {"text": "[]", "ok": True, "err": None, "latency": 0, "tokens": 0, "cost": 0})
-        h.gh = c
-        self.assertIsNone(h.warn_token_expiry(now=exp - 30 * 86400))  # far away: quiet
-        self.assertIn("2027-02-05", h.warn_token_expiry(now=exp - 10 * 86400))
-        self.assertIsNone(h.warn_token_expiry(now=exp - 10 * 86400 + 60))  # same day: once
-        self.assertIn("expired", h.warn_token_expiry(now=exp + 2 * 86400))
 
 
 if __name__ == "__main__":
