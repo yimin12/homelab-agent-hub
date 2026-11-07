@@ -14,6 +14,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = "https://api.github.com"
@@ -191,8 +192,17 @@ class Client:
                 raise
             # Our own branch from an earlier attempt whose PR step failed: point it at the new commit.
             self.req("PATCH", f"/repos/{OWNER}/{repo}/git/refs/heads/{branch}", {"sha": commit["sha"], "force": True})
-        pr = self.req("POST", f"/repos/{OWNER}/{repo}/pulls",
-                      {"title": title, "head": branch, "base": base_branch, "body": body, "draft": True})
+        try:
+            pr = self.req("POST", f"/repos/{OWNER}/{repo}/pulls",
+                          {"title": title, "head": branch, "base": base_branch, "body": body, "draft": True})
+        except GitHubError as err:
+            if "HTTP 422" not in str(err):
+                raise
+            # An earlier attempt opened the PR but its answer was lost: reuse that PR.
+            open_ = self.req("GET", f"/repos/{OWNER}/{repo}/pulls?head={OWNER}:{urllib.parse.quote(branch)}&state=open")
+            if not open_:
+                raise
+            pr = open_[0]
         return pr["html_url"]
 
 

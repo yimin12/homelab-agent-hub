@@ -503,6 +503,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, {"followups": s.pending_deliveries(tid, after)})
             if method == "POST" and p[2:] == ["checkpoint"]:
                 return self.send(200, HUB.checkpoint(tid, self.body()))
+            if p[2:] == ["exec"] and t["kind"] == "speculative":
+                # driven by untrusted issue text: never reaches the Mac
+                return self.send(403, {"error": "speculative tasks cannot use the Mac executor"})
             if p[2:] == ["exec"] and method == "GET":
                 return self.send(200, {"jobs": execq.for_task(s, tid)})
             if p[2:] == ["exec"] and method == "POST":

@@ -92,6 +92,8 @@ def vault_path(vault, rel, write=False):
     root = vault_dir(vault)
     base = os.path.join(root, AGENTS_DIR) if write else root
     full = os.path.join(base, rel)
+    if not inside(root, base):  # Agents/ itself a symlink out of the vault
+        raise CapError("the Agents folder leaves the vault")
     if not inside(base, full):
         raise CapError("path leaves the allowed folder")
     return full

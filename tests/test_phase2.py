@@ -208,6 +208,14 @@ class ExecutorHttp(unittest.TestCase):
         # and the executor token opens nothing else
         self.assertEqual(self.req("GET", "/api/snapshot", None, {"X-Agents-Token": "executor-secret"})[0], 401)
 
+    def test_speculative_task_cannot_use_the_mac(self):
+        s = self.hub.store
+        tid = s.x("INSERT INTO tasks(ts,title,spec,model,status,kind) VALUES(0,'t','s','sonnet','running','speculative')").lastrowid
+        w = {"X-Worker-Token": safety.task_token("worker-secret", tid)}
+        self.assertEqual(self.req("POST", f"/api/internal/tasks/{tid}/exec",
+                                  {"capability": "obsidian_read", "params": {"vault": "v", "path": "a.md"}}, w)[0], 403)
+        self.assertEqual(self.req("GET", f"/api/internal/tasks/{tid}/exec", None, w)[0], 403)
+
     def test_worker_request_long_poll_claim_and_result(self):
         s = self.hub.store
         tid = s.x("INSERT INTO tasks(ts,title,spec,model,status) VALUES(0,'t','s','sonnet','running')").lastrowid
