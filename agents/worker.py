@@ -211,7 +211,7 @@ def main():
                 checkpoint(step, {"state": "blocked", "summary": v.get("summary", ""),
                                   "attention": f"Mac job(s) {', '.join(map(str, ids))} did not finish in "
                                                f"{EXEC_WAIT_MAX // 3600} h (is the Mac executor offline?). "
-                                               "They stay queued; ask again once it is back."}, "exec-timeout")
+                                               "They were cancelled; ask again once it is back."}, "exec-timeout")
                 return 0
             continue
         if v["state"] == "waiting":

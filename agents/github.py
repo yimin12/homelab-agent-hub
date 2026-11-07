@@ -144,6 +144,8 @@ class Client:
                 return b if raw else (json.loads(b) if b else {})
         except urllib.error.HTTPError as err:
             raise GitHubError(f"{method} {path.split('?')[0]}: HTTP {err.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as err:
+            raise GitHubError(f"{method} {path.split('?')[0]}: {type(err).__name__}") from None
 
     def issues_since(self, repo, per_page=30):
         return self.req("GET", f"/repos/{OWNER}/{repo}/issues?state=open&sort=created&direction=desc&per_page={per_page}")
@@ -180,7 +182,13 @@ class Client:
         t = self.req("POST", f"/repos/{OWNER}/{repo}/git/trees", {"base_tree": base_sha, "tree": tree})
         commit = self.req("POST", f"/repos/{OWNER}/{repo}/git/commits",
                           {"message": title, "tree": t["sha"], "parents": [base_sha]})
-        self.req("POST", f"/repos/{OWNER}/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+        try:
+            self.req("POST", f"/repos/{OWNER}/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+        except GitHubError as err:
+            if "HTTP 422" not in str(err):
+                raise
+            # Our own branch from an earlier attempt whose PR step failed: point it at the new commit.
+            self.req("PATCH", f"/repos/{OWNER}/{repo}/git/refs/heads/{branch}", {"sha": commit["sha"], "force": True})
         pr = self.req("POST", f"/repos/{OWNER}/{repo}/pulls",
                       {"title": title, "head": branch, "base": base_branch, "body": body, "draft": True})
         return pr["html_url"]

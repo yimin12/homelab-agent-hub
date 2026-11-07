@@ -72,7 +72,11 @@ def _event_text(e):
 def build_prompt(events, tasks):
     ev = "\n".join(json.dumps(dict(id=e["id"], thread=e["thread"], sender=e["sender"], kind=e["kind"],
                                    text=_event_text(e)), ensure_ascii=False) for e in events)
-    tk = "\n".join(f"- task {t['id']}: {t['title']} [{t['status']}/{t['state']}]" for t in tasks) or "(none)"
+    def title(t):  # speculative task titles carry an issue title: third-party text (D11)
+        if t.get("kind") == "speculative":
+            return untrusted([{"sender": "github", "thread": f"task {t['id']}", "text": t["title"]}])
+        return t["title"]
+    tk = "\n".join(f"- task {t['id']}: {title(t)} [{t['status']}/{t['state']}]" for t in tasks) or "(none)"
     return (
         f"Active tasks:\n{tk}\n\nNew events (one JSON per line; kind=report comes from a worker, "
         f"kind=escalation from the watchdog):\n{ev}\n\n"
@@ -159,7 +163,7 @@ def release(store, bid=None, failed=False):
 
 
 def _decide_and_apply(store, llm, evs, bid):
-    tasks = store.rows("SELECT id,title,status,state FROM tasks WHERE status NOT IN ('done','failed','dropped') ORDER BY id")
+    tasks = store.rows("SELECT id,title,status,state,kind FROM tasks WHERE status NOT IN ('done','failed','dropped') ORDER BY id")
     r = llm(build_prompt(evs, tasks), role="router", system=SYSTEM)
     store.x("INSERT INTO router_runs(ts,n_events,latency,tokens,cost,ok) VALUES(?,?,?,?,?,?)",
             (time.time(), len(evs), r["latency"], r["tokens"], r["cost"], int(r["ok"])))

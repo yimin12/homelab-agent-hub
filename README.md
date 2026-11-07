@@ -67,8 +67,10 @@ it would take (dashboard), `on` starts a speculative task. The worker gets a tar
 from the hub (it never sees the token), and the harness requires: baseline tests pass; the change adds a
 test and a fix; the new test fails without the fix and everything passes with it; ≤5 files, ≤200 lines,
 nothing under `.github/`, `.githooks/`, `deploy/`, `terraform/`. Only then the hub re-checks against
-GitHub's own copy and opens a DRAFT PR (branch `agents/issue-N-tT`) and the Router announces it in
-#agents. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
+GitHub's own copy and opens a DRAFT PR (branch `agents/issue-N-tT`, the sandbox's test output in the
+body) and the Router announces it in #agents. The hub re-checks size and paths, not the tests: the proof
+runs in the worker pod, so it guards against mistakes, not against a manipulated worker. Review and run
+the tests before marking a PR ready. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
 repo are in `agents/github.py`; the worker image has python3 and git only, so star-monitor (`go test`)
 cannot pass the baseline and is always dropped.
 

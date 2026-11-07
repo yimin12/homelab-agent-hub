@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
+from . import execq
 from .safety import task_token
 
 NS = os.environ.get("AGENTS_NAMESPACE", "agents")
@@ -158,7 +159,9 @@ class LocalLauncher:
 
     def start(self, task):
         # Like a Job: the worker gets its own task token and none of the hub's secrets.
-        env = {k: v for k, v in os.environ.items() if k not in ("WORKER_SECRET", "WATCHDOG_TOKEN", "DASHBOARD_TOKEN")}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("WORKER_SECRET", "WATCHDOG_TOKEN", "DASHBOARD_TOKEN", "EXECUTOR_TOKEN", "GITHUB_TOKEN")
+               and not k.startswith("SLACK_")}
         env.update(TASK_ID=str(task["id"]), HUB_URL=self.hub or HUB_URL, WORKER_MODEL=task["model"] or "sonnet",
                    WORKER_TOKEN=task_token(os.environ.get("WORKER_SECRET", ""), task["id"]))
         work = os.path.join(os.environ.get("LOCAL_WORK", "/tmp/agents-work"), str(task["id"]))
@@ -198,6 +201,7 @@ def reconcile(store, launcher):
                 store.save_task(t["id"], status="failed" if cur["state"] == "failed" else "done")
                 continue
             store.save_task(t["id"], status="failed", state="failed", attention=f"worker ended ({st}) without a result")
+            execq.cancel_for_task(store, t["id"])  # nobody is waiting for its Mac jobs any more
             store.log_step(t["id"], "hub", "worker-ended", st)
             store.post_event(f"task:{t['id']}", "hub", "report", f"task {t['id']} failed: worker ended ({st}) without a result")
     slots = MAX_WORKERS - len(store.rows("SELECT id FROM tasks WHERE status='running'"))

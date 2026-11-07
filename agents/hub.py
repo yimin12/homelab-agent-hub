@@ -158,6 +158,9 @@ class Hub:
         pr_body = (f"Refs #{meta['issue']}\n\nDraft opened by homelab-agents speculative execution (task {t['id']}). "
                    f"The issue was reproduced by a new failing test, which passes with this change; "
                    f"`{meta.get('test')}` passes.\n\n**Summary (model-written):** {summary}\n\n"
+                   f"<details><summary>Test output from the worker sandbox (re-run it yourself: the hub only "
+                   f"re-checks the size limits, not the tests)</summary>\n\nWithout the fix:\n{fence(tests.get('before'))}\n"
+                   f"With the fix:\n{fence(tests.get('after'))}\n</details>\n\n"
                    "Review before merging. Nothing has been applied anywhere.")
         url = self.gh.open_draft_pr(meta["repo"], meta["base_branch"], meta["base_sha"], branch, changes,
                                     f"Fix #{meta['issue']}: {_s(body.get('title'))[:60] or t['title'][7:70]}", pr_body)
@@ -234,6 +237,11 @@ class Hub:
             status = "done" if state == "ready" else state
         self.store.save_task(tid, state=state, summary=summary, attention=attention or None,
                              step=int(body.get("step") or t["step"]), status=status)
+        if state in ("ready", "failed", "dropped", "blocked"):
+            # The worker stops here: Mac jobs it never collected must not run later (no duplicate PDFs).
+            n = execq.cancel_for_task(self.store, tid)
+            if n:
+                self.store.log_step(tid, "hub", "exec-cancelled", f"{n} Mac job(s)")
         self.store.log_step(tid, f"worker:{tid}", f"step {body.get('step')}: {state}", _s(body.get("note"))[:300])
         changed = state != t["state"] or attention != (t["attention"] or "")
         if t.get("kind") == "speculative":
@@ -270,6 +278,11 @@ def slack_escape(text):
     """Slack control sequences (<!channel>, <!here>, <@U..>, <http://..|label>) only work through < and >.
     Our messages are plain text, so escape them: model text cannot ping everyone or disguise a link."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def fence(text):
+    """Test output as a markdown code block that the output itself cannot close."""
+    return "```text\n" + _s(text)[-1500:].replace("```", "'''") + "\n```"
 
 
 def _s(v):
