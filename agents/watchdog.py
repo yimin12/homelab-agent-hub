@@ -11,13 +11,13 @@ import urllib.request
 from .llm import FatalLLMError, call, extract_json
 
 HUB = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
-TOKEN = os.environ.get("WORKER_TOKEN", "")
+TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
 SYSTEM = "You audit agent workers from outside the system. Output only JSON."
 
 
 def hub(method, path, body=None):
     req = urllib.request.Request(HUB + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"X-Worker-Token": TOKEN, "Content-Type": "application/json"})
+                                 headers={"X-Watchdog-Token": TOKEN, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
 

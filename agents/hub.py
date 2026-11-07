@@ -11,16 +11,16 @@ HTTP (internal only, port 8080):
   GET  /api/outbox                                   messages for people (newest first)
   GET  /api/snapshot                                 tasks + outbox + counts in one answer
   GET  /api/stream                                   SSE: event "agents" with a snapshot on every change
-  For workers and the watchdog (header X-Worker-Token = WORKER_TOKEN):
+  For a worker (header X-Worker-Token = HMAC(WORKER_SECRET, task id): valid for that one task only):
   GET  /api/internal/tasks/<id>                      task + pending follow-ups
   GET  /api/internal/tasks/<id>/followups
   POST /api/internal/tasks/<id>/checkpoint           state, summary, attention, report, step
+  For the watchdog (header X-Watchdog-Token = WATCHDOG_TOKEN):
   GET  /api/internal/overview                        active tasks with recent steps (watchdog input)
   POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog
 
 Background loop (every second): Router round -> start/reap workers -> post outbox to Slack.
 """
-import hmac
 import http.server
 import json
 import os
@@ -32,11 +32,14 @@ import traceback
 
 from . import channels, launcher as launchers, router
 from .llm import FatalLLMError
+from .safety import same, task_token
 from .store import FINAL, STATES, Store
 
 DATA = os.environ.get("DATA_DIR", "/data")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
-WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
+WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
+WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
+SLACK_MAX_ATTEMPTS = 8  # with backoff 5s·2^n that is about 20 minutes before a message counts as failed
 REPORTS = os.path.join(DATA, "reports")
 
 
@@ -49,6 +52,10 @@ class Hub:
         self.store, self.launcher, self.slack = store, launcher, slack
         self.llm = llm
         self.router_pause_until = 0
+        # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
+        n = router.release(store)
+        if n:
+            log(f"returned {n} claimed events to the queue")
 
     # -- loop --------------------------------------------------------------------------------------
     def tick(self):
@@ -74,19 +81,37 @@ class Hub:
             time.sleep(1)
 
     def post_slack(self):
+        """Post due outbox messages. A failure only delays that message (exponential backoff); after
+        SLACK_MAX_ATTEMPTS it is marked failed, so one bad message (channel_not_found) never blocks the rest."""
+        from .slack import thread_target
+        now = time.time()
         for m in self.store.rows("SELECT * FROM outbox WHERE thread LIKE 'slack:%' AND posted NOT LIKE '%slack%' "
-                                 "ORDER BY id LIMIT 10"):
-            from .slack import thread_target
+                                 "AND COALESCE(next_try,0) <= ? ORDER BY id LIMIT 10", (now,)):
             target = thread_target(m["thread"])
             try:
                 ts = self.slack.post(target[0], m["text"], target[1]) if target else None
-                self.store.x("UPDATE outbox SET posted=? WHERE id=?", (json.dumps({"slack": ts or "skip"}), m["id"]))
+                self.store.x("UPDATE outbox SET posted=?, error=NULL WHERE id=?",
+                             (json.dumps({"slack": ts or "skip"}), m["id"]))
             except Exception as err:  # noqa: BLE001
-                log("slack post failed:", str(err)[:120])
-                break
+                n = (m.get("attempts") or 0) + 1
+                msg = f"{type(err).__name__}: {str(err)[:200]}"
+                if n >= SLACK_MAX_ATTEMPTS:
+                    self.store.x("UPDATE outbox SET attempts=?, error=?, posted=? WHERE id=?",
+                                 (n, msg, json.dumps({"slack": "failed"}), m["id"]))
+                    log(f"slack post {m['id']} failed for good:", msg[:120])
+                else:
+                    self.store.x("UPDATE outbox SET attempts=?, error=?, next_try=? WHERE id=?",
+                                 (n, msg, now + 5 * 2 ** (n - 1), m["id"]))
+                    log(f"slack post {m['id']} failed (attempt {n}):", msg[:120])
 
     def slack_event(self, thread, sender, text, meta):
-        self.store.post_event(thread, sender, "user", text, meta)
+        """A Slack message. Slack may deliver the same message more than once (retries when our ack was
+        late, reconnects); (channel, ts) identifies it, so later copies are dropped."""
+        from .slack import dedupe_key
+        if not self.store.first_seen(dedupe_key(meta)):
+            log("slack: duplicate dropped", f"(retry {meta.get('retry_attempt', 0)})")
+            return None
+        return self.store.post_event(thread, sender, "user", text, meta)
 
     # -- checkpoints from workers ------------------------------------------------------------------
     def checkpoint(self, tid, body):
@@ -143,8 +168,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _tok(self, header, want):
-        got = self.headers.get(header, "")
-        return bool(want) and hmac.compare_digest(got, want)
+        return same(self.headers.get(header), want)
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -158,8 +182,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, b"ok", "text/plain")
         parts = path.strip("/").split("/")
         if path.startswith("/api/internal/"):
-            if not self._tok("X-Worker-Token", WORKER_TOKEN):
-                return self.send(401, {"error": "unauthorized"})
             return self.internal(method, parts[2:])
         if path.startswith("/api/"):
             if not self._tok("X-Agents-Token", DASHBOARD_TOKEN):
@@ -209,7 +231,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f = os.path.join(REPORTS, f"{int(p[1])}.md")
             if not os.path.exists(f):
                 return self.send(404, {"error": "no report"})
-            return self.send(200, open(f, "rb").read(), "text/markdown; charset=utf-8")
+            with open(f, "rb") as fh:
+                return self.send(200, fh.read(), "text/markdown; charset=utf-8")
         if p == ["outbox"]:
             return self.send(200, HUB.snapshot()["outbox"])
         if p == ["stream"]:
@@ -242,7 +265,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # -- worker / watchdog API -------------------------------------------------------------------
     def internal(self, method, p):
+        """Watchdog routes need the watchdog token; task routes need the token of exactly that task, so a
+        worker that leaks its token (prompt injection) can only touch its own task."""
         s = HUB.store
+        if p in (["overview"], ["escalations"]):
+            if not self._tok("X-Watchdog-Token", WATCHDOG_TOKEN):
+                return self.send(401, {"error": "unauthorized"})
+        elif len(p) >= 2 and p[0] == "tasks" and p[1].isdigit() and len(p[1]) < 12:
+            if not (WORKER_SECRET and self._tok("X-Worker-Token", task_token(WORKER_SECRET, int(p[1])))):
+                return self.send(401, {"error": "unauthorized"})
+        else:
+            return self.send(401, {"error": "unauthorized"})
         if method == "GET" and p == ["overview"]:
             tasks = s.rows("SELECT id,title,spec,status,state,attention,summary,step,updated FROM tasks WHERE status='running'")
             for t in tasks:
@@ -293,8 +326,8 @@ def build(store_path=None, launcher=None, llm=None):
 
 
 def main():
-    if not (DASHBOARD_TOKEN and WORKER_TOKEN):
-        sys.exit("DASHBOARD_TOKEN and WORKER_TOKEN must be set")
+    if not (DASHBOARD_TOKEN and WORKER_SECRET and WATCHDOG_TOKEN):
+        sys.exit("DASHBOARD_TOKEN, WORKER_SECRET and WATCHDOG_TOKEN must be set")
     hub = build()
     threading.Thread(target=hub.loop, daemon=True).start()
     if hub.slack:

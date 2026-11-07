@@ -7,8 +7,8 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 ```
  dashboard (Agents page, ⌘K) ─┐                                     ┌─► Worker = one k8s Job per task
  Slack #agents / DM (Socket)  ─┼─► hub: gate → thread routing ─────►│   (Claude Code, sonnet/opus, own pod,
-                               │        → Router (haiku, batched)    │    only the Claude token, <untrusted>
-                               │        → outbox (only the Router    │    third-party text, bg commands capped)
+                               │        → Router (haiku, batched)    │    Claude token + its task's hub token,
+                               │        → outbox (only the Router    │    <untrusted> text, bg commands capped)
                                │          writes to people)          └─► checkpoints → hub (state, summary,
  watchdog CronJob (15 min) ────┘   state: SQLite on PVC hub-data          attention, REPORT.md)
 ```

@@ -12,15 +12,13 @@ features:
 oauth_config:
   scopes:
     bot:
-      - app_mentions:read   # @homelab-agents in a channel
       - channels:history    # messages in public channels the bot is in (#agents)
       - im:history          # direct messages to the bot
       - chat:write          # replies (in the same thread)
 settings:
   event_subscriptions:
     bot_events:
-      - app_mention
-      - message.channels
+      - message.channels    # also covers @mentions; no app_mention, it would duplicate them
       - message.im
   interactivity:
     is_enabled: false

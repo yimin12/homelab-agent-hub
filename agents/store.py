@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, ts REAL, task_id INT, na
 CREATE TABLE IF NOT EXISTS steplog(id INTEGER PRIMARY KEY, ts REAL, task_id INT, actor TEXT, step TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS router_runs(id INTEGER PRIMARY KEY, ts REAL, n_events INT, latency REAL,
     tokens INT, cost REAL, ok INT);
+CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts REAL);
 CREATE INDEX IF NOT EXISTS events_status ON events(status);
 CREATE INDEX IF NOT EXISTS steplog_task ON steplog(task_id);
 """
@@ -39,8 +40,16 @@ class Store:
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
+        self._add_columns("outbox", {"attempts": "INT DEFAULT 0", "next_try": "REAL DEFAULT 0", "error": "TEXT"})
         self.lock = threading.RLock()
         self.version = 0  # bumped on every write; the SSE stream pushes when it changes
+
+    def _add_columns(self, table, cols):
+        """Columns added after the first release (CREATE TABLE IF NOT EXISTS does not add them)."""
+        have = {r[1] for r in self.c.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols.items():
+            if name not in have:
+                self.c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def x(self, sql, args=()):
         with self.lock:
@@ -72,6 +81,14 @@ class Store:
     def post_event(self, thread, sender, kind, text, meta=None):
         return self.x("INSERT INTO events(ts,thread,sender,kind,text,meta) VALUES(?,?,?,?,?,?)",
                       (time.time(), thread, sender, kind, text, json.dumps(meta or {}))).lastrowid
+
+    def first_seen(self, key):
+        """True the first time a key is seen (de-duplicates external deliveries, e.g. Slack retries)."""
+        with self.lock:
+            if self.c.execute("INSERT OR IGNORE INTO seen(key,ts) VALUES(?,?)", (key, time.time())).rowcount:
+                self.c.execute("DELETE FROM seen WHERE ts < ?", (time.time() - 7 * 86400,))
+                return True
+            return False
 
     def log_step(self, task_id, actor, step, note=""):
         self.x("INSERT INTO steplog(ts,task_id,actor,step,note) VALUES(?,?,?,?,?)",

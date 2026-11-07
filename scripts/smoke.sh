@@ -6,7 +6,7 @@ cd "$(git rev-parse --show-toplevel)"
 tmp=$(mktemp -d)
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 export DATA_DIR=$tmp/data LOCAL_WORK=$tmp/work LAUNCHER=local PORT=$port HUB_URL=http://127.0.0.1:$port
-export DASHBOARD_TOKEN=smoke-dash WORKER_TOKEN=smoke-worker CLAUDE_BIN=$PWD/tests/fake/claude PYTHONPATH=$PWD
+export DASHBOARD_TOKEN=smoke-dash WORKER_SECRET=smoke-worker-secret WATCHDOG_TOKEN=smoke-watchdog CLAUDE_BIN=$PWD/tests/fake/claude PYTHONPATH=$PWD
 python3 -m agents.hub 2>"$tmp/hub.err" &
 pid=$!; disown "$pid"
 trap 'kill $pid 2>/dev/null; rm -rf "$tmp"' EXIT

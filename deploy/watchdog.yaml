@@ -27,7 +27,7 @@ spec:
               env:
                 - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
                 - {name: CLAUDE_CODE_OAUTH_TOKEN, valueFrom: {secretKeyRef: {name: claude, key: CLAUDE_CODE_OAUTH_TOKEN}}}
-                - {name: WORKER_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: WORKER_TOKEN}}}
+                - {name: WATCHDOG_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: WATCHDOG_TOKEN}}}
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
               resources:
                 requests: {cpu: 20m, memory: 64Mi}

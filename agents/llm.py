@@ -13,6 +13,21 @@ class FatalLLMError(RuntimeError):
     """Login, quota or rate problems: retrying will not help."""
 
 
+FATAL_STATUS = {401, 402, 403, 429}  # auth, billing, permission, rate/usage limit
+# Only used when the CLI gives no HTTP status (older versions, errors before the API call). Whole
+# phrases the CLI prints for these cases, not single words that ordinary errors may contain.
+FATAL_PHRASES = ("invalid api key", "please run /login", "failed to authenticate", "oauth token has expired",
+                 "usage limit reached", "credit balance is too low")
+
+
+def is_fatal(d, err):
+    """Retrying will not help: decided by the CLI's structured api_error_status when present."""
+    status = d.get("api_error_status") if isinstance(d, dict) else None
+    if isinstance(status, int):
+        return status in FATAL_STATUS
+    return bool(err) and any(k in err.lower() for k in FATAL_PHRASES)
+
+
 def call(prompt, role="router", system="Be concise. Output only what is asked.", model=None, timeout=240,
          tools=False, cwd=None, resume=None):
     """One `claude -p` call. Router/watchdog calls get no tools at all; workers may use tools in their
@@ -28,7 +43,7 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
     if resume:
         cmd += ["--resume", resume]
     t0 = time.time()
-    err, d = None, {}
+    err, d, fatal = None, {}, False
     try:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         out = p.stdout.strip()
@@ -38,16 +53,16 @@ def call(prompt, role="router", system="Be concise. Output only what is asked.",
             err = (out + p.stderr)[-400:] or f"rc={p.returncode}"
         if not d and not err:
             err = (p.stderr or f"rc={p.returncode}")[-400:]
-        if d.get("is_error"):
-            err = str(d.get("result"))[:400]
+        if d.get("is_error") or (p.returncode and not err and not d.get("result")):
+            err = str(d.get("result") or f"rc={p.returncode}")[:400]
+        fatal = is_fatal(d, err)
     except subprocess.TimeoutExpired:
         err = "timeout"
     except FileNotFoundError:
         err = "claude CLI not found"
     lat = time.time() - t0
     if err:
-        low = err.lower()
-        if any(k in low for k in ("login", "credit", "usage limit", "quota", "rate limit", "unauthorized", "oauth")):
+        if fatal:
             raise FatalLLMError(err)
         return dict(text="", ok=False, err=err, latency=lat, tokens=0, cost=0, session=None)
     u = d.get("usage") or {}
