@@ -15,6 +15,7 @@ import urllib.request
 os.environ.setdefault("DASHBOARD_TOKEN", "dash-secret")
 os.environ.setdefault("WORKER_SECRET", "worker-secret")
 os.environ.setdefault("WATCHDOG_TOKEN", "watchdog-secret")
+os.environ.setdefault("EXECUTOR_TOKEN", "executor-secret")
 os.environ["DATA_DIR"] = tempfile.mkdtemp()
 
 from agents import channels, gate, hub, launcher, llm as llm_mod, router, safety, slack, worker  # noqa: E402
@@ -839,7 +840,8 @@ class Http(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/internal/overview", headers={"X-Agents-Token": "dash-secret"})[0], 401)
         self.assertEqual(self.req("GET", "/api/tasks", headers={"X-Agents-Token": "dash-secret"})[0], 200)
         code, body = self.req("GET", "/api/snapshot", headers={"X-Agents-Token": "dash-secret"})
-        self.assertEqual((code, sorted(json.loads(body))[:3]), (200, ["at", "counts", "ok"]))
+        self.assertEqual(code, 200)
+        self.assertTrue({"at", "counts", "ok", "tasks", "executors", "exec_jobs", "speculative"} <= set(json.loads(body)))
 
     def test_message_and_checkpoint(self):
         d = {"X-Agents-Token": "dash-secret", "X-Agents-User": "demo-user"}

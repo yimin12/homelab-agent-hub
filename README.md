@@ -23,6 +23,8 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 | D7 long commands in the background, 30-minute cap | `agents/bg.py` |
 | D8 channel rules: ≤100 words, only decision / review / failure, no tool traces | `agents/channels.py` |
 | D9 state in one store, stateless workers that can be restarted | SQLite on PVC; Jobs |
+| D6 speculative execution: new issues -> sandbox reproduce + fix -> draft PR only with proof | `agents/github.py`, `agents/speculative.py` |
+| D9 (phase 2) store/compute split: named jobs for the Mac, leased, offline-safe | `agents/execq.py`, `agents/capabilities.py`, `mac-executor/` |
 | D10 watchdog outside the system, report only | `agents/watchdog.py`, `deploy/watchdog.yaml` |
 | D11 third-party text tagged `<untrusted>`, worker isolation by pod, not by regex | `worker.untrusted`, `launcher.render_job` |
 
@@ -34,6 +36,41 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
   tasks (workers run with `--dangerously-skip-permissions`), and the hub logs a warning at startup.
 - Messages from other workspaces (Slack Connect, `user_team` ≠ our team) are always ignored.
 - The dashboard is reached only through the dashboard's own login.
+
+## Mac executor (phase 2, D9)
+
+A worker can ask for a job on the user's MacBook by adding `"mac": [{"capability", "params"}]` to its
+status line; the harness (not the model) queues it with the hub and waits (state `waiting`, silent).
+`mac-executor/executor.py` runs on the Mac under launchd, connects out to
+`https://agents.dev.example.com/api/executor/*` (internal gateway, LAN/VPN only; nothing else is routed
+there and the hub answers 404 to anything else that comes that way), claims one job at a time by lease
+(heartbeat every 30 s, lease 120 s; a lost lease puts the job back in order, 3 losses = failed), and
+keeps results on disk until the hub has them (results are idempotent by job id). Offline = jobs wait.
+
+| Capability | Params (validated by the hub and again on the Mac, `agents/capabilities.py`) | Does |
+| --- | --- | --- |
+| `transcribe` | `url` (https YouTube) or `path` (absolute, under ~ or /Volumes), with `VCONVERT_HOME` defaulting to `~/demo-video-project` | the convert-vedio skill's loop unattended (status → services/import/retry/wait/notes); notes by local Claude (no Bash, no web) |
+| `obsidian_read` | `vault` (a folder under `OBSIDIAN_ROOT` (defaults to `~/DemoVault`) containing `.obsidian/`), `path` (relative) | reads anywhere in the vault; symlinks out are refused |
+| `obsidian_write` | `vault`, `path`, `content`, `mode` create/overwrite/append | writes .md/.txt/.canvas/.json only under `<vault>/Agents/` |
+| `claude_task` | `prompt`, `untrusted` (third-party text, wrapped), `timeout_min` 1–60, `model` | `claude -p` in an isolated job directory: tools Read/Grep/Glob/Edit/Write/WebFetch/WebSearch, `dontAsk`, reads and writes only in the workdir, user settings not loaded, secrets paths denied |
+| `file_report` | `title`, `markdown` | markdown → HTML (raw HTML escaped, CSP none) → Chrome PDF → scp to `REPORTS_HOST` → `NN title.pdf` under `REPORTS_DIR` (default `~/reports`) (next number, never overwrites) |
+
+On the executor host, configure its credentials and run `mac-executor/install.sh` (launchd agent
+`org.example.homelab-agents-executor`, log `~/Library/Logs/homelab-agents-executor.log`).
+
+## Speculative execution (phase 2, D6)
+
+The hub polls new issues in `SPECULATIVE_REPOS` every 5 minutes with the GitHub token (Secret `github`,
+hub only). Gate: issues newer than the first poll, not PRs, not bots, opened by the owner, a member or a
+collaborator (star-monitor is public). `SPECULATIVE_MODE` (`deploy/config.yaml`): `observe` records what
+it would take (dashboard), `on` starts a speculative task. The worker gets a tarball of the default branch
+from the hub (it never sees the token), and the harness requires: baseline tests pass; the change adds a
+test and a fix; the new test fails without the fix and everything passes with it; ≤5 files, ≤200 lines,
+nothing under `.github/`, `.githooks/`, `deploy/`, `terraform/`. Only then the hub re-checks against
+GitHub's own copy and opens a DRAFT PR (branch `agents/issue-N-tT`) and the Router announces it in
+#agents. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
+repo are in `agents/github.py`; the worker image has python3 and git only, so star-monitor (`go test`)
+cannot pass the baseline and is always dropped.
 
 ## Phase 1 limits
 
@@ -61,4 +98,5 @@ Argo CD (app `agents`) syncs `deploy/`. Workers run the hub's own image.
 | `claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `save_agents_claude_token.py` (from `claude setup-token`) |
 | `slack` | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | `save_agents_slack.py` (app from `slack-app-manifest.yaml`) |
 | Hub, workers, watchdog and executor | Configure separate credentials appropriate to each role. | Provision credentials for the target deployment. |
+| `github` | `GITHUB_TOKEN` (fine-grained: the 4 repos; Issues read, Contents and Pull requests read/write) | `save_agents_github.py` |
 | `ghcr-pull` | image pull | `save_ghcr_pull.py --namespace agents` |

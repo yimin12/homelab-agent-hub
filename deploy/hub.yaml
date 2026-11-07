@@ -27,10 +27,14 @@ spec:
             - {name: MAX_WORKERS, value: "3"}
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # workers reuse this pod's image
             - {name: SLACK_ALLOWED_USERS, valueFrom: {configMapKeyRef: {name: agents-config, key: SLACK_ALLOWED_USERS, optional: true}}}
+            - {name: SPECULATIVE_MODE, valueFrom: {configMapKeyRef: {name: agents-config, key: SPECULATIVE_MODE, optional: true}}}
+            - {name: SPECULATIVE_REPOS, valueFrom: {configMapKeyRef: {name: agents-config, key: SPECULATIVE_REPOS, optional: true}}}
+            - {name: SLACK_NOTIFY_CHANNEL, valueFrom: {configMapKeyRef: {name: agents-config, key: SLACK_NOTIFY_CHANNEL, optional: true}}}
           envFrom:
             - secretRef: {name: claude}
             - secretRef: {name: internal}
             - secretRef: {name: slack, optional: true}
+            - secretRef: {name: github, optional: true}   # GITHUB_TOKEN (D6), hub only: workers never get it
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 3, periodSeconds: 10}
           livenessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 15, periodSeconds: 30}

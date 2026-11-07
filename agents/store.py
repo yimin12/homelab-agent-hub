@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS steplog(id INTEGER PRIMARY KEY, ts REAL, task_id INT,
 CREATE TABLE IF NOT EXISTS router_runs(id INTEGER PRIMARY KEY, ts REAL, n_events INT, latency REAL,
     tokens INT, cost REAL, ok INT);
 CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, ts REAL);
+CREATE TABLE IF NOT EXISTS exec_jobs(id INTEGER PRIMARY KEY, ts REAL, executor TEXT, capability TEXT,
+    params TEXT, task_id INT, status TEXT DEFAULT 'queued', lease TEXT, lease_until REAL, attempts INT DEFAULT 0,
+    claimed_ts REAL, finished_ts REAL, exit_status INT, result TEXT, error TEXT, seen_by_task INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS executors(name TEXT PRIMARY KEY, last_seen REAL, version TEXT, capabilities TEXT);
+CREATE INDEX IF NOT EXISTS exec_jobs_status ON exec_jobs(executor, status);
 CREATE INDEX IF NOT EXISTS events_status ON events(status);
 CREATE INDEX IF NOT EXISTS steplog_task ON steplog(task_id);
 """
@@ -41,6 +46,7 @@ class Store:
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.executescript(SCHEMA)
         self._add_columns("events", {"attempts": "INT DEFAULT 0"})
+        self._add_columns("tasks", {"kind": "TEXT DEFAULT 'task'", "meta": "TEXT DEFAULT '{}'"})
         self._add_columns("outbox", {"attempts": "INT DEFAULT 0", "next_try": "REAL DEFAULT 0", "error": "TEXT"})
         self.lock = threading.RLock()
         self.version = 0  # bumped on every write; the SSE stream pushes when it changes

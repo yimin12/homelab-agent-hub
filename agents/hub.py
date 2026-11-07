@@ -15,15 +15,30 @@ HTTP (internal only, port 8080):
   GET  /api/internal/tasks/<id>                      task + unacknowledged follow-ups
   GET  /api/internal/tasks/<id>/followups?after=N    unacknowledged follow-ups with delivery id > N
   POST /api/internal/tasks/<id>/checkpoint           state, summary, attention, report, step, ack=[ids]
+  GET  /api/internal/tasks/<id>/exec                 this task's Mac executor jobs (with results)
+  POST /api/internal/tasks/<id>/exec                 {"capability", "params"} queue a job for the Mac (D9)
+  GET  /api/internal/tasks/<id>/repo                 speculative task: tarball of the repo's default branch
+  POST /api/internal/tasks/<id>/proposal             speculative task: {"changes", "summary", "tests"} ->
+                                                     the hub re-checks the thresholds and opens a DRAFT PR
   For the watchdog (header X-Watchdog-Token = WATCHDOG_TOKEN):
   GET  /api/internal/overview                        active tasks with recent steps (watchdog input)
   POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog
 
-Background loop (every second): Router round -> start/reap workers -> post outbox to Slack.
+  For the Mac executor (header X-Executor-Token = EXECUTOR_TOKEN; the only paths the internal gateway
+  forwards, from agents.dev.example.com):
+  POST /api/executor/heartbeat                       {"name", "capabilities", "version"}
+  POST /api/executor/claim                           {"name", "capabilities", "wait"} long-poll -> {"job"}
+  POST /api/executor/jobs/<id>/heartbeat             {"lease"} -> {"ok", "cancel"}
+  POST /api/executor/jobs/<id>/result                {"lease", "ok", "exit_status", "result", "error"}
+  Requests that came through the gateway (it sets X-Agents-Via: gateway) reach nothing else.
+
+Background loop (every second): Router round -> start/reap workers -> executor leases -> GitHub issues
+(D6, every few minutes) -> post outbox to Slack.
 """
 import http.server
 import json
 import os
+import re
 import socketserver
 import sys
 import threading
@@ -31,7 +46,7 @@ import time
 import traceback
 import urllib.parse
 
-from . import channels, launcher as launchers, router
+from . import capabilities, channels, execq, github, launcher as launchers, router
 from .llm import FatalLLMError
 from .safety import same, task_token
 from .store import FINAL, STATES, Store
@@ -40,6 +55,12 @@ DATA = os.environ.get("DATA_DIR", "/data")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
 WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
+EXECUTOR_TOKEN = os.environ.get("EXECUTOR_TOKEN", "")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+SPECULATIVE_MODE = os.environ.get("SPECULATIVE_MODE", "observe")  # off | observe | on
+SPECULATIVE_POLL = int(os.environ.get("SPECULATIVE_POLL_SECONDS", "300"))
+SLACK_NOTIFY_CHANNEL = os.environ.get("SLACK_NOTIFY_CHANNEL", "")  # where speculative PRs are announced
+MAX_OPEN_EXEC_JOBS = 10  # per task
 DENIED = "抱歉，你没有权限使用这个 agent 系统。Sorry, you are not authorised to use this agent system."
 SLACK_MAX_ATTEMPTS = 8  # with backoff 5s·2^n that is about 20 minutes before a message counts as failed
 REPORTS = os.path.join(DATA, "reports")
@@ -56,6 +77,8 @@ class Hub:
         self.llm = llm
         self.router_pause_until = 0
         self.router_failures = 0
+        self.gh = github.Client(GITHUB_TOKEN) if GITHUB_TOKEN else None
+        self.gh_next = 0
         # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
         n = router.release(store)
         if n:
@@ -81,7 +104,8 @@ class Hub:
                 log(f"router round failed ({self.router_failures}x):", type(err).__name__, str(err)[:120])
                 if not isinstance(err, (router.UnusableAnswer, router.ModelUnavailable)):
                     traceback.print_exc()
-        for step in (lambda: launchers.reconcile(self.store, self.launcher), self.post_slack if self.slack else None):
+        for step in (lambda: launchers.reconcile(self.store, self.launcher), lambda: execq.reap(self.store),
+                     self.poll_github, self.post_slack if self.slack else None):
             if step is None:
                 continue
             try:
@@ -96,6 +120,60 @@ class Hub:
             except Exception:  # noqa: BLE001 - keep the hub alive, log the bug
                 traceback.print_exc()
             time.sleep(1)
+
+    def poll_github(self):
+        """D6: new issues -> speculative tasks (mode on) or a record of what would happen (observe)."""
+        if not self.gh or SPECULATIVE_MODE == "off" or time.time() < self.gh_next:
+            return
+        self.gh_next = time.time() + SPECULATIVE_POLL
+        n = github.poll(self.store, self.gh, SPECULATIVE_MODE)
+        if n and SLACK_NOTIFY_CHANNEL:
+            for t in self.store.rows("SELECT id FROM tasks WHERE kind='speculative' AND origin_thread IS NULL"):
+                self.store.save_task(t["id"], origin_thread=f"slack:{SLACK_NOTIFY_CHANNEL}:")
+        if n:
+            log(f"github: {n} new speculative task(s)")
+
+    def propose(self, t, body):
+        """A speculative worker's fix -> a draft PR, only if every threshold holds here too."""
+        meta = json.loads(t.get("meta") or "{}")
+        if t.get("kind") != "speculative" or not self.gh:
+            return 400, {"ok": False, "problems": ["not a speculative task, or GitHub is not configured"]}
+        if meta.get("pr_url"):
+            return 200, {"ok": True, "pr_url": meta["pr_url"], "duplicate": True}
+        if not meta.get("base_sha"):
+            return 400, {"ok": False, "problems": ["the repo was never fetched"]}
+        tests = body.get("tests") if isinstance(body.get("tests"), dict) else {}
+        if not (tests.get("reproduced") is True and tests.get("passed") is True):
+            return 400, {"ok": False, "problems": ["the harness did not report reproduced + passing tests"]}
+        changes = body.get("changes")
+        pre = github.check_changes(changes, {})
+        if pre and not all("lines changed" in p for p in pre):
+            return 400, {"ok": False, "problems": pre}
+        originals = {c["path"]: self.gh.file_at(meta["repo"], c["path"], meta["base_sha"]) for c in changes}
+        probs = github.check_changes(changes, originals)
+        if probs:
+            return 400, {"ok": False, "problems": probs}
+        branch = f"{github.BRANCH_PREFIX}{meta['issue']}-t{t['id']}"
+        summary = channels.clean(_s(body.get("summary")), limit=300)
+        pr_body = (f"Refs #{meta['issue']}\n\nDraft opened by homelab-agents speculative execution (task {t['id']}). "
+                   f"The issue was reproduced by a new failing test, which passes with this change; "
+                   f"`{meta.get('test')}` passes.\n\n**Summary (model-written):** {summary}\n\n"
+                   "Review before merging. Nothing has been applied anywhere.")
+        url = self.gh.open_draft_pr(meta["repo"], meta["base_branch"], meta["base_sha"], branch, changes,
+                                    f"Fix #{meta['issue']}: {_s(body.get('title'))[:60] or t['title'][7:70]}", pr_body)
+        meta["pr_url"] = url
+        self.store.save_task(t["id"], meta=json.dumps(meta))
+        self.store.log_step(t["id"], "hub", "draft-pr", url)
+        return 200, {"ok": True, "pr_url": url}
+
+    def repo_tarball(self, t):
+        meta = json.loads(t.get("meta") or "{}")
+        if t.get("kind") != "speculative" or not self.gh:
+            return None
+        if not meta.get("base_sha"):
+            meta["base_branch"], meta["base_sha"] = self.gh.default_branch(meta["repo"])
+            self.store.save_task(t["id"], meta=json.dumps(meta))
+        return self.gh.tarball(meta["repo"], meta["base_sha"])
 
     def post_slack(self):
         """Post due outbox messages. A failure only delays that message (exponential backoff); after
@@ -158,6 +236,13 @@ class Hub:
                              step=int(body.get("step") or t["step"]), status=status)
         self.store.log_step(tid, f"worker:{tid}", f"step {body.get('step')}: {state}", _s(body.get("note"))[:300])
         changed = state != t["state"] or attention != (t["attention"] or "")
+        if t.get("kind") == "speculative":
+            # D6: silent unless a draft PR was opened (the dashboard shows every result).
+            pr = json.loads(t.get("meta") or "{}").get("pr_url")
+            if changed and state == "ready" and pr:
+                self.store.post_event(f"task:{tid}", f"worker:{tid}", "report",
+                                      f"[ready] speculative task {tid} 「{t['title']}」 opened a draft PR: {pr}\n{summary}")
+            return {"ok": True}
         if changed and channels.worth_notifying(state, attention):
             # A report for the Router to relay (only it talks to people).
             self.store.post_event(f"task:{tid}", f"worker:{tid}", "report",
@@ -165,10 +250,15 @@ class Hub:
         return {"ok": True}
 
     def snapshot(self):
-        tasks = self.store.rows("SELECT id,title,status,state,attention,summary,model,step,ts,updated,origin_thread "
-                                "FROM tasks ORDER BY id DESC LIMIT 100")
+        tasks = self.store.rows("SELECT id,title,status,state,attention,summary,model,step,ts,updated,origin_thread,"
+                                "kind,meta FROM tasks ORDER BY id DESC LIMIT 100")
+        for t in tasks:
+            m = json.loads(t.pop("meta") or "{}")
+            t["pr_url"], t["issue_url"] = m.get("pr_url"), m.get("issue_url")
         out = self.store.rows("SELECT id,ts,sender,thread,text,task_id FROM outbox ORDER BY id DESC LIMIT 50")
-        return {"ok": True, "at": int(time.time()), "tasks": tasks, "outbox": out,
+        return {"ok": True, "at": int(time.time()), "tasks": tasks, "outbox": out, **execq.status(self.store),
+                "speculative": {"mode": SPECULATIVE_MODE if self.gh else "off", "repos": github.configured_repos(),
+                                "issues": self.store.cfg("gh_issues", [])[:20]},
                 "router_error": self.store.cfg("router_error"),
                 "counts": {s: sum(1 for t in tasks if t["state"] == s) for s in STATES}}
 
@@ -222,9 +312,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def route(self, method):
         path = self.path.split("?")[0].rstrip("/")
+        parts = path.strip("/").split("/")
+        if self.headers.get("X-Agents-Via") and not path.startswith("/api/executor/"):
+            # Came in through the internal gateway: only the executor API is reachable that way.
+            return self.send(404, {"error": "not found"})
         if path == "/healthz":
             return self.send(200, b"ok", "text/plain")
-        parts = path.strip("/").split("/")
+        if path.startswith("/api/executor/"):
+            if not self._tok("X-Executor-Token", EXECUTOR_TOKEN):
+                self.close_connection = True
+                return self.send(401, {"error": "unauthorized"})
+            return self.executor(method, parts[2:])
         if path.startswith("/api/internal/"):
             return self.internal(method, parts[2:])
         if path.startswith("/api/"):
@@ -270,6 +368,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not t:
                 return self.send(404, {"error": "not found"})
             t["steps"] = s.rows("SELECT ts,actor,step,note FROM steplog WHERE task_id=? ORDER BY id DESC LIMIT 50", (t["id"],))
+            t["exec_jobs"] = [execq.public(j) for j in s.rows("SELECT * FROM exec_jobs WHERE task_id=? ORDER BY id", (t["id"],))]
+            m = json.loads(t.pop("meta", None) or "{}")
+            t["pr_url"], t["issue_url"] = m.get("pr_url"), m.get("issue_url")
             t["has_report"] = os.path.exists(os.path.join(REPORTS, f"{t['id']}.md"))
             return self.send(200, t)
         if len(p) == 3 and p[0] == "tasks" and p[2] == "report" and _id(p[1]) is not None:
@@ -308,6 +409,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             self.close_connection = True
 
+    # -- Mac executor API (D9) --------------------------------------------------------------------
+    def executor(self, method, p):
+        s = HUB.store
+        if method != "POST":
+            return self.send(405, {"error": "method"})
+        b = self.body()
+        if p in (["heartbeat"], ["claim"]):
+            name = b.get("name")
+            if not (isinstance(name, str) and re.fullmatch(r"[a-z0-9-]{1,32}", name)):
+                return self.send(400, {"error": "bad executor name"})
+            caps = b.get("capabilities")
+            caps = [c for c in caps if c in capabilities.SPECS] if isinstance(caps, list) else None
+            execq.seen(s, name, caps, b.get("version"))
+            if p == ["heartbeat"]:
+                return self.send(200, {"ok": True, "now": time.time()})
+            wait = b.get("wait", 0)
+            end = time.time() + (min(25, max(0, wait)) if isinstance(wait, (int, float)) else 0)
+            while True:
+                job = execq.claim(s, name, caps)
+                if job or time.time() >= end:
+                    if job:
+                        log(f"executor {name} claimed job {job['id']} ({job['capability']})")
+                    return self.send(200, {"job": job})
+                time.sleep(1)
+                execq.seen(s, name)
+        if len(p) == 3 and p[0] == "jobs" and _id(p[1]) is not None and p[2] in ("heartbeat", "result"):
+            lease = b.get("lease") if isinstance(b.get("lease"), str) else ""
+            try:
+                if p[2] == "heartbeat":
+                    return self.send(200, execq.heartbeat(s, int(p[1]), lease))
+                r = execq.finish(s, int(p[1]), lease, b.get("ok") is True, b.get("exit_status"),
+                                 b.get("result"), b.get("error"))
+                return self.send(200 if r["ok"] else 404, r)
+            except execq.Conflict:
+                return self.send(409, {"error": "job is leased to another claim"})
+        return self.send(404, {"error": "not found"})
+
     # -- worker / watchdog API -------------------------------------------------------------------
     def internal(self, method, p):
         """Watchdog routes need the watchdog token; task routes need the token of exactly that task, so a
@@ -337,7 +475,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"ok": True})
         if len(p) >= 2 and p[0] == "tasks" and _id(p[1]) is not None:
             tid = int(p[1])
-            t = s.one("SELECT id,title,spec,model,status,state FROM tasks WHERE id=?", (tid,))
+            t = s.one("SELECT id,title,spec,model,status,state,kind,meta FROM tasks WHERE id=?", (tid,))
+            if t:
+                m = json.loads(t.pop("meta") or "{}")
+                t["test"] = m.get("test") if t["kind"] == "speculative" else None
             if not t:
                 return self.send(404, {"error": "not found"})
             if method == "GET" and len(p) == 2:
@@ -349,6 +490,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, {"followups": s.pending_deliveries(tid, after)})
             if method == "POST" and p[2:] == ["checkpoint"]:
                 return self.send(200, HUB.checkpoint(tid, self.body()))
+            if p[2:] == ["exec"] and method == "GET":
+                return self.send(200, {"jobs": execq.for_task(s, tid)})
+            if p[2:] == ["exec"] and method == "POST":
+                b = self.body()
+                n = s.one("SELECT COUNT(*) n FROM exec_jobs WHERE task_id=? AND status IN ('queued','claimed')", (tid,))["n"]
+                if n >= MAX_OPEN_EXEC_JOBS:
+                    return self.send(429, {"error": "too many open executor jobs for this task"})
+                try:
+                    jid = execq.submit(s, "mac", b.get("capability"), b.get("params"), tid)
+                except capabilities.ParamError as err:
+                    return self.send(400, {"error": str(err)})
+                s.log_step(tid, f"worker:{tid}", "exec-request", f"job {jid}: {b.get('capability')}")
+                return self.send(200, {"ok": True, "job": jid})
+            full = s.one("SELECT * FROM tasks WHERE id=?", (tid,))
+            if p[2:] == ["repo"] and method == "GET":
+                try:
+                    data = HUB.repo_tarball(full)
+                except github.GitHubError as err:
+                    return self.send(502, {"error": str(err)})
+                return self.send(200, data, "application/gzip") if data else self.send(400, {"error": "not speculative"})
+            if p[2:] == ["proposal"] and method == "POST":
+                try:
+                    code, out = HUB.propose(full, self.body())
+                except github.GitHubError as err:
+                    code, out = 502, {"ok": False, "problems": [str(err)]}
+                return self.send(code, out)
         return self.send(404, {"error": "not found"})
 
 

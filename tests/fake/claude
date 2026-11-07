@@ -17,7 +17,12 @@ if "New events" in prompt:  # Router
             else:
                 out.append({"id": e["id"], "action": "reply", "reply": "Thought: relay\n任务完成，可以验收。"})
     result = json.dumps(out, ensure_ascii=False)
-else:  # Worker (tools allowed, runs in its workspace)
+elif "Results of the Mac jobs" in prompt:  # Worker, second step: the Mac executor answered
+    ok = "smoke vault content" in prompt
     open("REPORT.md", "w").write("# Smoke report\nall good\n")
-    result = 'Did the work.\n{"state": "ready", "summary": "smoke done", "attention": ""}'
+    result = 'Did the work.\n{"state": "%s", "summary": "smoke done", "attention": ""}' % ("ready" if ok else "failed")
+else:  # Worker, first step: ask the Mac for a file from the vault
+    req = {"state": "progress", "summary": "need a note from the Mac", "attention": "",
+           "mac": [{"capability": "obsidian_read", "params": {"vault": "Smoke", "path": "notes/a.md"}}]}
+    result = "Asking the Mac.\n" + json.dumps(req)
 print(json.dumps({"result": result, "usage": {"input_tokens": 10, "output_tokens": 5}, "session_id": "s1", "total_cost_usd": 0}))

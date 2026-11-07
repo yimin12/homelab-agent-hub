@@ -1,0 +1,9 @@
+{
+  "name": "homelab-agents-report-render",
+  "private": true,
+  "type": "module",
+  "description": "Markdown -> print HTML for file_report (Chrome headless turns it into a PDF)",
+  "dependencies": {
+    "marked": "14.1.4"
+  }
+}

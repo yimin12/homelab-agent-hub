@@ -7,3 +7,10 @@ data:
   # get one "not authorised" reply a day and are logged. Empty = every member of the workspace (the hub
   # logs a warning). Users of other workspaces (Slack Connect) are always ignored.
   SLACK_ALLOWED_USERS: "U0EXAMPLE3C"
+  # D6 speculative execution: off | observe (record which new issues would be taken, dashboard only) |
+  # on (each new issue by the owner/a collaborator becomes a speculative task; a proven small fix
+  # becomes a DRAFT PR). Needs Secret agents/github (homelab scripts/save_agents_github.py).
+  SPECULATIVE_MODE: "observe"
+  SPECULATIVE_REPOS: "homelab-dashboard,homelab-agents,star-monitor,homelab-k3s"
+  # Where draft PRs are announced (the #agents channel id).
+  SLACK_NOTIFY_CHANNEL: "C0EXAMPLE1A"

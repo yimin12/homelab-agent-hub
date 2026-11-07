@@ -14,5 +14,6 @@ scripts/smoke.sh
 if [ "${CI_DOCKER:-1}" = "1" ] && command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   step "docker image (linux/amd64)"
   docker build -q --platform linux/amd64 -t homelab-agents:ci . >/dev/null
+  docker run --rm --platform linux/amd64 homelab-agents:ci claude --version  # the musl binary really runs
 fi
 step "CI passed"
