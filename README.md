@@ -96,9 +96,10 @@ login), then Forgejo Actions (`.forgejo/workflows/ci.yml`) test → image
 makes Argo CD (app `agents`) sync `deploy/`. Workers run the hub's own image.
 
 The primary repository is `https://git.dev.example.com/yimin12/homelab-agents` (Forgejo in the homelab).
-GitHub keeps a push mirror of `main` only (Actions off), so the hub's `agents/issue-*` draft-PR branches
-on GitHub survive, but **never merge on GitHub**: GitHub's main is overwritten on the next push. To take
-a speculative PR, fetch its branch from the `github` remote and merge it into Forgejo's main.
+GitHub is a push mirror of all branches (Actions off). Forgejo's push mirror deletes every GitHub
+branch that Forgejo lacks, so draft-PR branches the hub pushes to GitHub for a Forgejo-primary repo
+(this one, homelab-k3s, homelab-dashboard, star-monitor) disappear on the next sync. Never push or
+merge on GitHub; speculative execution needs Forgejo support in the hub before it can target these repos.
 
 ## Secrets (namespace agents; all also in Vault, Vaultwarden, ~/.homelab)
 
