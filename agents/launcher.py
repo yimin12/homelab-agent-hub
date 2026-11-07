@@ -13,7 +13,7 @@ from . import execq
 from .safety import task_token
 
 NS = os.environ.get("AGENTS_NAMESPACE", "agents")
-IMAGE = os.environ.get("AGENTS_IMAGE", "ghcr.io/yimin12/homelab-agents:main")
+IMAGE = os.environ.get("AGENTS_IMAGE", "git.dev.example.com/yimin12/homelab-agents:main")
 HUB_URL = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
 DEADLINE = int(os.environ.get("WORKER_DEADLINE_SECONDS", str(4 * 3600)))
@@ -51,7 +51,7 @@ def render_job(task_id, model="sonnet", image=IMAGE, hub=HUB_URL, deadline=DEADL
                 "spec": {
                     "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
                     "serviceAccountName": "agents-worker",
-                    "imagePullSecrets": [{"name": "ghcr-pull"}],
+                    "imagePullSecrets": [{"name": "forgejo-registry"}, {"name": "ghcr-pull"}],
                     "nodeSelector": {"kubernetes.io/arch": "amd64"},
                     "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
                                         "fsGroup": 10001, "seccompProfile": {"type": "RuntimeDefault"}},

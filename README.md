@@ -91,8 +91,14 @@ git config core.hooksPath .githooks     # local gate: CI + Claude review before 
 ```
 
 CI/CD as in homelab-dashboard: local pre-push gate (tests, smoke, image, Claude review with your own
-login), then GitHub test → image `ghcr.io/yimin12/homelab-agents:sha-<commit>` → Trivy → deploy bump;
-Argo CD (app `agents`) syncs `deploy/`. Workers run the hub's own image.
+login), then Forgejo Actions (`.forgejo/workflows/ci.yml`) test → image
+`git.dev.example.com/yimin12/homelab-agents:sha-<commit>` → Trivy → deploy bump; Forgejo's push webhook
+makes Argo CD (app `agents`) sync `deploy/`. Workers run the hub's own image.
+
+The primary repository is `https://git.dev.example.com/yimin12/homelab-agents` (Forgejo in the homelab).
+GitHub keeps a push mirror of `main` only (Actions off), so the hub's `agents/issue-*` draft-PR branches
+on GitHub survive, but **never merge on GitHub**: GitHub's main is overwritten on the next push. To take
+a speculative PR, fetch its branch from the `github` remote and merge it into Forgejo's main.
 
 ## Secrets (namespace agents; all also in Vault, Vaultwarden, ~/.homelab)
 

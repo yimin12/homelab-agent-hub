@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The whole CI, identical locally (pre-push hook) and on GitHub: unit tests, the end-to-end smoke test
+# The whole CI, identical locally (pre-push hook) and on Forgejo Actions: unit tests, the end-to-end smoke test
 # with a fake model, and (locally, CI_DOCKER=1) the Docker image. Exits non-zero on any failure.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local CI gate: pushing to main runs the full CI and a Claude review first; either failing stops
 # the push. Enable once per clone: git config core.hooksPath .githooks
-# (GitHub runs the same checks again, and only commits that pass there get deployed.)
+# (Forgejo Actions runs the same checks again, and only commits that pass there get deployed.)
 set -euo pipefail
 zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref remote_sha; do

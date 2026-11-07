@@ -17,7 +17,7 @@ spec:
           restartPolicy: Never
           automountServiceAccountToken: false
           enableServiceLinks: false
-          imagePullSecrets: [{name: ghcr-pull}]
+          imagePullSecrets: [{name: forgejo-registry}, {name: ghcr-pull}]
           securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
           nodeSelector: {kubernetes.io/arch: amd64}
           containers:

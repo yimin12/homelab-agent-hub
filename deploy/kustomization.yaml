@@ -1,4 +1,4 @@
-# Applied by Argo CD (app "agents" in the homelab repo). CI sets newTag after tests and the image scan
+# Applied by Argo CD (app "agents" in the homelab repo). CI (.forgejo/workflows/ci.yml) sets newName and newTag after tests and the image scan
 # pass; do not edit by hand except to roll back.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

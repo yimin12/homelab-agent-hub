@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude reviews the change between two commits and gives a verdict. Used by the pre-push hook
-# with your local Claude login (it does not run on GitHub). Read-only tools.
+# with your local Claude login (it does not run in CI). Read-only tools.
 # Exit 0 = approved, 1 = blocked or no verdict.  Usage: scripts/review.sh <base> [<head>]
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
