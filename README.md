@@ -73,6 +73,7 @@ runs in the worker pod, so it guards against mistakes, not against a manipulated
 the tests before marking a PR ready. Everything else stays silent (dashboard only). Nothing is merged or applied. Test commands per
 repo are in `agents/github.py`; the worker image has python3 and git only, so star-monitor (`go test`)
 cannot pass the baseline and is always dropped.
+The hub reads the token's expiry from GitHub's answers and, from 14 days before, says so once a day on the dashboard and in #agents.
 
 ## Phase 1 limits
 

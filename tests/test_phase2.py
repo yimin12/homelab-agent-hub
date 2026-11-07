@@ -723,5 +723,25 @@ class ReviewNotes2(unittest.TestCase):
         self.assertEqual(github.poll(s, gh, "on"), 1)  # not lost: the seen-mark was rolled back too
 
 
+class TokenExpiry(unittest.TestCase):
+    def test_header_parsed_and_warning_once_a_day(self):
+        class R:
+            headers = {"github-authentication-token-expiration": "2027-02-05 00:00:00 UTC"}
+            def read(self): return b"[]"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        c = github.Client("t", opener=lambda req, timeout: R())
+        c.issues_since("homelab-agents")
+        exp = c.expires
+        self.assertEqual(time.strftime("%Y-%m-%d", time.gmtime(exp)), "2027-02-05")
+        h = hub.build(os.path.join(tempfile.mkdtemp(), "x.db"), launcher=launcher.LocalLauncher(),
+                      llm=lambda *a, **k: {"text": "[]", "ok": True, "err": None, "latency": 0, "tokens": 0, "cost": 0})
+        h.gh = c
+        self.assertIsNone(h.warn_token_expiry(now=exp - 30 * 86400))  # far away: quiet
+        self.assertIn("2027-02-05", h.warn_token_expiry(now=exp - 10 * 86400))
+        self.assertIsNone(h.warn_token_expiry(now=exp - 10 * 86400 + 60))  # same day: once
+        self.assertIn("expired", h.warn_token_expiry(now=exp + 2 * 86400))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ It re-checks every threshold on its own before pushing anything. Nothing is ever
 Issue text is untrusted (it can come from anyone who can open an issue): it reaches the worker only
 wrapped as <untrusted>, and only issues by the owner/members/collaborators, not bots, pass the gate."""
 import base64
+import calendar
 import difflib
 import json
 import os
@@ -132,6 +133,7 @@ class Client:
     def __init__(self, token, api=API, opener=None):
         self.token, self.api = token, api
         self.open = opener or urllib.request.urlopen
+        self.expires = None  # epoch seconds, from GitHub's github-authentication-token-expiration header
 
     def req(self, method, path, body=None, raw=False, timeout=30):
         h = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
@@ -143,12 +145,24 @@ class Client:
         r = urllib.request.Request(self.api + path, data=data, method=method, headers=h)
         try:
             with self.open(r, timeout=timeout) as resp:
+                self._note_expiry(getattr(resp, "headers", None))
                 b = resp.read()
                 return b if raw else (json.loads(b) if b else {})
         except urllib.error.HTTPError as err:
             raise GitHubError(f"{method} {path.split('?')[0]}: HTTP {err.code}") from None
         except (urllib.error.URLError, OSError, ValueError) as err:
             raise GitHubError(f"{method} {path.split('?')[0]}: {type(err).__name__}") from None
+
+    def _note_expiry(self, headers):
+        v = headers.get("github-authentication-token-expiration") if headers else None
+        if not v:
+            return
+        for fmt in ("%Y-%m-%d %H:%M:%S %Z", "%Y-%m-%d %H:%M:%S %z"):
+            try:
+                self.expires = calendar.timegm(time.strptime(v.strip(), fmt))
+                return
+            except ValueError:
+                continue
 
     def issues_since(self, repo, per_page=30):
         return self.req("GET", f"/repos/{OWNER}/{repo}/issues?state=open&sort=created&direction=desc&per_page={per_page}")

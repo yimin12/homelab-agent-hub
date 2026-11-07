@@ -59,6 +59,7 @@ EXECUTOR_TOKEN = os.environ.get("EXECUTOR_TOKEN", "")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 SPECULATIVE_MODE = os.environ.get("SPECULATIVE_MODE", "observe")  # off | observe | on
 SPECULATIVE_POLL = int(os.environ.get("SPECULATIVE_POLL_SECONDS", "300"))
+TOKEN_WARN_DAYS = 14
 SLACK_NOTIFY_CHANNEL = os.environ.get("SLACK_NOTIFY_CHANNEL", "")  # where speculative PRs are announced
 MAX_OPEN_EXEC_JOBS = 10  # per task
 DENIED = "抱歉，你没有权限使用这个 agent 系统。Sorry, you are not authorised to use this agent system."
@@ -127,11 +128,33 @@ class Hub:
             return
         self.gh_next = time.time() + SPECULATIVE_POLL
         n = github.poll(self.store, self.gh, SPECULATIVE_MODE)
+        self.warn_token_expiry()
         if n and SLACK_NOTIFY_CHANNEL:
             for t in self.store.rows("SELECT id FROM tasks WHERE kind='speculative' AND origin_thread IS NULL"):
                 self.store.save_task(t["id"], origin_thread=f"slack:{SLACK_NOTIFY_CHANNEL}:")
         if n:
             log(f"github: {n} new speculative task(s)")
+
+    def warn_token_expiry(self, now=None):
+        """The GitHub token expires (fine-grained tokens always do): say so once a day from 14 days before."""
+        now = now or time.time()
+        exp = self.gh.expires if self.gh else None
+        if not exp:
+            return None
+        days = int((exp - now) // 86400)
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if days > TOKEN_WARN_DAYS or self.store.cfg("gh_expiry_warned") == today:
+            return None
+        self.store.set_cfg("gh_expiry_warned", today)
+        when = time.strftime("%Y-%m-%d", time.gmtime(exp))
+        text = (f"GitHub token for speculative execution expires {when} ({max(days, 0)} days). "
+                "Create a new fine-grained token for the same 4 repos and run "
+                "`python3 ~/project/homelab/scripts/save_agents_github.py`, then restart the hub."
+                if days >= 0 else f"GitHub token for speculative execution expired on {when}; speculative execution is stopped.")
+        for thread in ("dashboard",) + ((f"slack:{SLACK_NOTIFY_CHANNEL}:",) if SLACK_NOTIFY_CHANNEL else ()):
+            self.store.add_outbox(text, thread, sender="hub")
+        log(f"github: token expires {when}")
+        return text
 
     def propose(self, t, body):
         """A speculative worker's fix -> a draft PR, only if every threshold holds here too."""
@@ -266,7 +289,8 @@ class Hub:
         out = self.store.rows("SELECT id,ts,sender,thread,text,task_id FROM outbox ORDER BY id DESC LIMIT 50")
         return {"ok": True, "at": int(time.time()), "tasks": tasks, "outbox": out, **execq.status(self.store),
                 "speculative": {"mode": SPECULATIVE_MODE if self.gh else "off", "repos": github.configured_repos(),
-                                "issues": self.store.cfg("gh_issues", [])[:20]},
+                                "issues": self.store.cfg("gh_issues", [])[:20],
+                                "token_expires": int(self.gh.expires) if self.gh and self.gh.expires else None},
                 "router_error": self.store.cfg("router_error"),
                 "counts": {s: sum(1 for t in tasks if t["state"] == s) for s in STATES}}
 
