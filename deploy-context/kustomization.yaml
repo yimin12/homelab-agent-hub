@@ -1,0 +1,11 @@
+# Applied by Argo CD (app "context" in the homelab repo, develop.md 30). CI (.forgejo/workflows/ci.yml) sets
+# newName and newTag of the context-api image after tests and the image scan pass; do not edit by hand
+# except to roll back.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: context
+resources: [postgres.yaml, api.yaml]
+images:
+  - name: homelab-agents-context
+    newName: git.dev.example.com/yimin12/homelab-agents-context
+    newTag: main

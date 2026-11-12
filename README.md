@@ -115,3 +115,27 @@ merge on GitHub; speculative execution needs Forgejo support in the hub before i
 | Hub, workers, watchdog and executor | Configure separate credentials appropriate to each role. | Provision credentials for the target deployment. |
 | `forgejo` | `FORGEJO_TOKEN` (bot `agents-bot` on git.dev.example.com: write collaborator on the 4 repos; scopes write:repository, read:issue, read:user) | `setup_agents_forgejo.py` |
 | `ghcr-pull` | image pull | `save_ghcr_pull.py --namespace agents` |
+
+## Context index (ctxdb, develop.md 30)
+
+A second image from this repo (`ctxdb/Dockerfile` → `git.dev.example.com/yimin12/homelab-agents-context`, deployed
+by Argo CD app `context` from `deploy-context/`): Postgres + pgvector index of every host's agent context —
+subagents, skills, CLAUDE.md / AGENTS.md, memories, and the system prompts in `agents/*.py` (read-only, host
+`cluster`). **The files on the hosts are the master copy**; the index is rebuilt by re-syncing.
+
+| Piece | Where |
+| --- | --- |
+| kinds, secret blocking, token estimates (shared with the hosts) | `ctxdb/model.py` |
+| store (Postgres; in-memory twin for tests) | `ctxdb/store.py` |
+| HTTP: `/api/sync/*` (hosts), `/api/admin/*` (dashboard), `/mcp` | `ctxdb/server.py`, `ctxdb/mcp.py` |
+| host daemon: scan → manifest → upload → apply queued edits (backup first, conflict on a changed file) | `ctxsync/ctxsync.py`, `ctxsync/install.sh` |
+
+MCP for Claude Code on a host with ctxsync installed (read-only tools `search_context`, `get_context`,
+`list_context`; the token comes from the header helper, not from the config):
+
+```
+claude mcp add-json --scope user homelab-context \
+  '{"type":"http","url":"https://context.dev.example.com/mcp","headersHelper":"~/.local/share/ctxsync/mcp-headers.sh"}'
+```
+
+`PG_TEST_DSN=postgresql://… python3 -m unittest tests.test_ctxdb` runs the store suite against a real pgvector too.

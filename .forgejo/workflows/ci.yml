@@ -6,11 +6,13 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["deploy/**"]
+    paths-ignore: ["deploy/**", "deploy-context/**"]
   pull_request:
 
 env:
   IMAGE: git.dev.example.com/yimin12/homelab-agents
+  # context-api (ctxdb/, develop.md 30): second image from the same commit, deployed by deploy-context/.
+  CTX_IMAGE: git.dev.example.com/yimin12/homelab-agents-context
 
 jobs:
   test:
@@ -32,6 +34,7 @@ jobs:
     runs-on: k8s-amd64
     outputs:
       digest: ${{ steps.build.outputs.digest }}
+      ctx_digest: ${{ steps.build.outputs.ctx_digest }}
     steps:
       - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: build
@@ -53,6 +56,16 @@ jobs:
           digest=$(node -p 'require("./meta.json")["containerimage.digest"]')
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pushed $IMAGE@$digest"
+          buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=ctxdb \
+            --opt platform=linux/amd64 \
+            --opt attest:sbom= --opt attest:provenance=mode=max \
+            --opt label:org.opencontainers.image.source=https://git.dev.example.com/yimin12/homelab-agents \
+            --opt label:org.opencontainers.image.revision=$SHA \
+            --output "type=image,\"name=$CTX_IMAGE:sha-$SHA,$CTX_IMAGE:main\",push=true" \
+            --metadata-file meta-ctx.json
+          ctx_digest=$(node -p 'require("./meta-ctx.json")["containerimage.digest"]')
+          echo "ctx_digest=$ctx_digest" >> "$GITHUB_OUTPUT"
+          echo "pushed $CTX_IMAGE@$ctx_digest"
 
   scan:
     needs: image
@@ -64,6 +77,12 @@ jobs:
           TRIVY_PASSWORD: ${{ secrets.REGISTRY_TOKEN }}
           REF: ${{ env.IMAGE }}@${{ needs.image.outputs.digest }}
         run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress --platform linux/amd64 "$REF"
+      - name: Trivy, context-api image
+        env:
+          TRIVY_USERNAME: yimin12
+          TRIVY_PASSWORD: ${{ secrets.REGISTRY_TOKEN }}
+          REF: ${{ env.CTX_IMAGE }}@${{ needs.image.outputs.ctx_digest }}
+        run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress --platform linux/amd64 "$REF"
 
   # Pushes made with the automatic token do not start workflows, and deploy/** is ignored above.
   deploy:
@@ -74,7 +93,7 @@ jobs:
     steps:
       - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {ref: main, fetch-depth: 0}
-      - name: Point deploy/ at the new image
+      - name: Point deploy/ and deploy-context/ at the new images
         env:
           SHA: ${{ github.sha }}
         run: |
@@ -92,6 +111,8 @@ jobs:
             sed -i -E "s|^(    newName: ).*|\1${IMAGE}|; s/^(    newTag: ).*/\1sha-${SHA}/" "$f"
             grep -q "^    newName: " "$f" || sed -i -E "s|^(  - name: ghcr.io/yimin12/homelab-agents)$|\1\n    newName: ${IMAGE}|" "$f"
             grep -q "newName: ${IMAGE}$" "$f" && grep -q "newTag: sha-${SHA}$" "$f"
+            sed -i -E "s/^(    newTag: ).*/\1sha-${SHA}/" deploy-context/kustomization.yaml
+            grep -q "newTag: sha-${SHA}$" deploy-context/kustomization.yaml
             git commit -qam "Deploy sha-${SHA::7}"
             git push origin HEAD:main && exit 0
             git reset --hard --quiet origin/main

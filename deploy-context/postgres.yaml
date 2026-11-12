@@ -1,0 +1,46 @@
+# The index database: Postgres 17 + pgvector. It holds only an index of files that live on the hosts, so
+# losing it costs a re-sync, not data (develop.md 30). PVC pg-data and the network policies are in the
+# homelab repo (k3s/platform/91-context.yaml); the password is Secret context/postgres.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: postgres}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 3
+  selector: {matchLabels: {app: context-postgres}}
+  template:
+    metadata: {labels: {app: context-postgres}}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: {type: RuntimeDefault}}
+      nodeSelector: {kubernetes.io/arch: amd64}
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:0.8.7-pg17-trixie
+          env:
+            - {name: POSTGRES_DB, value: context}
+            - {name: POSTGRES_USER, value: context}
+            - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: postgres, key: POSTGRES_PASSWORD}}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{containerPort: 5432}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {exec: {command: [pg_isready, -U, context, -d, context]}, periodSeconds: 10}
+          livenessProbe: {exec: {command: [pg_isready, -U, context, -d, context]}, initialDelaySeconds: 30, periodSeconds: 30}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: pg-data}}
+        - {name: run, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres}
+spec:
+  selector: {app: context-postgres}
+  ports: [{port: 5432, targetPort: 5432}]

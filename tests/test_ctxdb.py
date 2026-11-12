@@ -1,0 +1,365 @@
+"""Context index (ctxdb) and host sync daemon (ctxsync): classification, secret blocking, the store
+(MemStore always; PgStore too when PG_TEST_DSN points at a Postgres with pgvector), the HTTP API's auth
+boundaries, MCP, and the daemon end to end against a live server on a temporary HOME."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "ctxsync"))
+
+from ctxdb import mcp, model, server  # noqa: E402
+from ctxdb.embed import HashEmbedder  # noqa: E402
+from ctxdb.store import MemStore, OpError, PgStore  # noqa: E402
+import ctxsync  # noqa: E402
+
+SKILL = """---
+name: grill-me
+description: Interview the user relentlessly about a plan or design
+---
+# Grill me
+
+Ask one question at a time about the plan until every branch is resolved.
+Give a recommended answer with each question, and explore the codebase instead of asking when you can.
+"""
+MEM = """---
+name: proxmox-version
+description: user runs PVE 9.2
+---
+Check tool compatibility against Proxmox VE 9.2.
+"""
+FAKE_KEY = "sk-ant-" + "a1B2c3D4" * 5  # built at run time so no scanner sees a literal key here
+
+
+class Model(unittest.TestCase):
+    def test_classify(self):
+        c = model.classify
+        self.assertEqual(c("~/.claude/CLAUDE.md"), "instructions")
+        self.assertEqual(c("~/AGENTS.md"), "instructions")
+        self.assertEqual(c("~/.claude/agents/code-reviewer.md"), "agent")
+        self.assertEqual(c("~/.claude/skills/grill-me/SKILL.md"), "skill")
+        self.assertEqual(c("~/.claude/skills/synced/x/SKILL.md"), "skill")
+        self.assertEqual(c("~/.claude/projects/-Users-a-project-x/memory/MEMORY.md"), "memory_index")
+        self.assertEqual(c("~/.claude/projects/-Users-a-project-x/memory/foo.md"), "memory")
+        self.assertEqual(c("~/project/homelab/CLAUDE.md"), "instructions")
+        self.assertEqual(c("~/project/vc/.claude/agents/a.md"), "agent")
+        for bad in ("~/.ssh/config", "~/.claude/settings.json", "~/project/x/README.md", "~/.claude/skills/x/ref.md"):
+            self.assertIsNone(c(bad), bad)
+
+    def test_safe_path(self):
+        self.assertTrue(model.safe_path("~/.claude/agents/a.md"))
+        for bad in ("/etc/passwd", "~/.claude/agents/../../.ssh/id.md", "~/x/../CLAUDE.md", "~//CLAUDE.md", None, 3):
+            self.assertFalse(model.safe_path(bad), bad)
+
+    def test_secrets(self):
+        self.assertTrue(model.looks_secret(f"key {FAKE_KEY}"))
+        self.assertTrue(model.looks_secret("PASSWORD=Abcdefghijklmnop1234"))
+        self.assertTrue(model.looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----"))
+        self.assertFalse(model.looks_secret("the token is stored in Vault under secret/homelab/x"))
+
+    def test_describe_and_resident(self):
+        d = model.describe("~/.claude/skills/grill-me/SKILL.md", SKILL)
+        self.assertEqual((d["kind"], d["name"]), ("skill", "grill-me"))
+        self.assertIn("Interview", d["description"])
+        self.assertLess(d["resident_tokens"], d["tokens"])
+        g = model.describe("~/.claude/CLAUDE.md", "# rules\n" + "x " * 400)
+        self.assertEqual(g["resident_tokens"], g["tokens"])
+        self.assertEqual(g["scope"], "global")
+        m = model.describe("~/.claude/projects/-Users-a-project-x/memory/p.md", MEM)
+        self.assertEqual(m["resident_tokens"], 0)
+        self.assertEqual(model.estimate_tokens("中文"), 2)
+
+    def test_frontmatter_folded(self):
+        fm, body = model.frontmatter("---\nname: a\ndescription: >\n  line one\n  line two\n---\nbody")
+        self.assertEqual(fm, {"name": "a", "description": "line one line two"})
+        self.assertEqual(body, "body")
+
+    def test_chunks(self):
+        text = "# A\n" + ("para. " * 100 + "\n\n") * 6 + "# B\nshort"
+        cs = model.chunks(text, size=800)
+        self.assertGreater(len(cs), 2)
+        self.assertTrue(all(len(c) <= 800 for c in cs))
+        self.assertEqual(cs[-1], "# B\nshort")
+
+
+class StoreSuite:
+    def make(self):
+        raise NotImplementedError
+
+    def setUp(self):
+        self.s = self.make()
+
+    def test_manifest_upsert_delete(self):
+        s = self.s
+        need = s.manifest("mbp", [{"path": "~/.claude/skills/grill-me/SKILL.md", "sha": model.sha(SKILL), "bytes": 1}])
+        self.assertEqual(need, ["~/.claude/skills/grill-me/SKILL.md"])
+        iid = s.upsert("mbp", "~/.claude/skills/grill-me/SKILL.md", SKILL)
+        self.assertEqual(s.manifest("mbp", [{"path": "~/.claude/skills/grill-me/SKILL.md", "sha": model.sha(SKILL)}]), [])
+        it = s.get_item(iid)
+        self.assertEqual((it["name"], it["kind"], it["content"]), ("grill-me", "skill", SKILL))
+        s.manifest("mbp", [])
+        self.assertIsNone(s.get_item(iid))
+
+    def test_blocked_never_has_content(self):
+        s = self.s
+        s.manifest("mbp", [{"path": "~/.claude/CLAUDE.md", "sha": "a" * 64, "blocked": True}])
+        it = s.list_items()[0]
+        self.assertEqual(it["status"], "blocked")
+        self.assertIsNone(s.get_item(it["id"])["content"])
+        with self.assertRaises(OpError):
+            s.create_op(it["id"], "update", "x", it["sha"])
+
+    def test_search_ranks_relevant(self):
+        s = self.s
+        a = s.upsert("mbp", "~/.claude/skills/grill-me/SKILL.md", SKILL)
+        s.upsert("mbp", "~/.claude/projects/-Users-a-project-x/memory/p.md", MEM)
+        hits = s.search("interview plan design question", k=2)
+        self.assertEqual(hits[0]["id"], a)
+        self.assertIn("snippet", hits[0])
+        self.assertEqual(s.search("proxmox", k=5, kind="memory")[0]["kind"], "memory")
+
+    def test_ops_lifecycle(self):
+        s = self.s
+        iid = s.upsert("mbp", "~/.claude/projects/-Users-a-project-x/memory/p.md", MEM)
+        sha = s.get_item(iid)["sha"]
+        with self.assertRaises(OpError):
+            s.create_op(iid, "update", "new", "stale")
+        with self.assertRaises(OpError):
+            s.create_op(iid, "update", f"new {FAKE_KEY}", sha)
+        op = s.create_op(iid, "update", MEM + "more\n", sha, actor="me")
+        self.assertEqual(op["state"], "pending")
+        with self.assertRaises(OpError):
+            s.create_op(iid, "delete", None, sha)
+        self.assertEqual([o["id"] for o in s.pending_ops("mbp")], [op["id"]])
+        self.assertEqual(s.pending_ops("orca01"), [])
+        self.assertFalse(s.finish_op("orca01", op["id"], "done"))  # another host cannot settle it
+        self.assertTrue(s.finish_op("mbp", op["id"], "done", "ok"))
+        self.assertTrue(s.finish_op("mbp", op["id"], "failed"))  # retried report: no change
+        self.assertEqual(s.get_item(iid)["ops"][0]["state"], "done")
+        self.assertEqual(s.list_items()[0]["pending_op"], None)
+        op2 = s.create_op(iid, "delete", None, sha)
+        self.assertTrue(s.cancel_op(op2["id"]))
+        self.assertFalse(s.cancel_op(op2["id"]))
+
+    def test_readonly_cluster(self):
+        s = self.s
+        iid = s.upsert("cluster", "homelab-agents/agents/router.py", "You route.", kind="prompt", readonly=True)
+        it = s.get_item(iid)
+        self.assertTrue(it["readonly"])
+        with self.assertRaises(OpError):
+            s.create_op(iid, "delete", None, it["sha"])
+
+    def test_stats(self):
+        s = self.s
+        s.upsert("mbp", "~/.claude/CLAUDE.md", "# rules\n" + "word " * 200)
+        s.upsert("mbp", "~/.claude/skills/grill-me/SKILL.md", SKILL)
+        s.touch_host("mbp", {"files": 2})
+        st = s.stats()["mbp"]
+        self.assertEqual(st["items"], 2)
+        self.assertGreater(st["resident_global"], 200)
+        self.assertIsNotNone(st["last_seen"])
+
+
+class MemStoreTest(StoreSuite, unittest.TestCase):
+    def make(self):
+        return MemStore(HashEmbedder())
+
+
+@unittest.skipUnless(os.environ.get("PG_TEST_DSN"), "PG_TEST_DSN not set")
+class PgStoreTest(StoreSuite, unittest.TestCase):
+    def make(self):
+        dsn = os.environ["PG_TEST_DSN"]
+        import psycopg
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("DROP TABLE IF EXISTS ops, chunks, items, hosts CASCADE")
+        return PgStore(dsn, HashEmbedder())
+
+
+# -- HTTP ----------------------------------------------------------------------------------------------------
+def serve(store):
+    server.STORE = store
+    server.SYNC_SECRET = "sync-secret"
+    server.ADMIN_TOKEN = "admin-secret"
+    srv = server.Server(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def call(url, method="GET", body=None, headers=None):
+    req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read()
+            return r.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+class Api(unittest.TestCase):
+    def setUp(self):
+        self.store = MemStore(HashEmbedder())
+        self.srv, self.url = serve(self.store)
+        self.mbp = {"Authorization": "Bearer " + server.host_token("mbp", "sync-secret"), "X-Ctx-Host": "mbp"}
+        self.admin = {"X-Ctx-Token": "admin-secret"}
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def test_auth_boundaries(self):
+        self.assertEqual(call(self.url + "/api/admin/items")[0], 401)
+        self.assertEqual(call(self.url + "/api/admin/items", headers={**self.admin, "X-Ctx-Via": "gateway"})[0], 404)
+        self.assertEqual(call(self.url + "/api/admin/items", headers=self.admin)[0], 200)
+        # a host token is not an admin token, and a token for mbp does not work as orca01
+        self.assertEqual(call(self.url + "/api/admin/items", headers=self.mbp)[0], 401)
+        self.assertEqual(call(self.url + "/api/sync/manifest", "POST", {"files": []},
+                              {**self.mbp, "X-Ctx-Host": "orca01"})[0], 401)
+        self.assertEqual(call(self.url + "/api/sync/manifest", "POST", {"files": []},
+                              {"Authorization": "Bearer " + server.host_token("cluster", "sync-secret"),
+                               "X-Ctx-Host": "cluster"})[0], 401)
+        self.assertEqual(call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 401)
+
+    def test_sync_ignores_unsafe_paths_and_secrets(self):
+        files = [{"path": "~/.ssh/id_rsa.md", "sha": "a" * 64}, {"path": "/etc/passwd", "sha": "b" * 64},
+                 {"path": "~/.claude/agents/a.md", "sha": model.sha("x")}]
+        code, r = call(self.url + "/api/sync/manifest", "POST", {"files": files}, self.mbp)
+        self.assertEqual((code, r["need"]), (200, ["~/.claude/agents/a.md"]))
+        code, r = call(self.url + "/api/sync/upload", "POST", {"files": [
+            {"path": "~/.claude/agents/a.md", "content": f"leak {FAKE_KEY}"}]}, self.mbp)
+        self.assertEqual(r["indexed"], 0)
+        self.assertEqual(self.store.list_items(), [])
+
+    def test_admin_flow_and_mcp(self):
+        call(self.url + "/api/sync/manifest", "POST", {"files": [
+            {"path": "~/.claude/skills/grill-me/SKILL.md", "sha": model.sha(SKILL)}]}, self.mbp)
+        call(self.url + "/api/sync/upload", "POST", {"files": [
+            {"path": "~/.claude/skills/grill-me/SKILL.md", "content": SKILL}]}, self.mbp)
+        items = call(self.url + "/api/admin/items", headers=self.admin)[1]["items"]
+        iid, sha = items[0]["id"], items[0]["sha"]
+        code, op = call(self.url + f"/api/admin/items/{iid}/ops", "POST",
+                        {"action": "update", "content": SKILL + "x\n", "base_sha": sha, "actor": "me"}, self.admin)
+        self.assertEqual(code, 201)
+        code, err = call(self.url + f"/api/admin/items/{iid}/ops", "POST", {"action": "delete", "base_sha": sha}, self.admin)
+        self.assertEqual(code, 409)
+        r = call(self.url + "/api/sync/manifest", "POST", {"files": [
+            {"path": "~/.claude/skills/grill-me/SKILL.md", "sha": sha}]}, self.mbp)[1]
+        self.assertEqual([o["id"] for o in r["ops"]], [op["id"]])
+        self.assertEqual(call(self.url + f"/api/admin/search?q=interview", headers=self.admin)[1]["hits"][0]["id"], iid)
+        # MCP: initialize, list, search, get
+        code, init = call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.mbp)
+        self.assertEqual(init["result"]["serverInfo"]["name"], "homelab-context")
+        self.assertEqual(call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.mbp)[0], 202)
+        tools = call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.mbp)[1]
+        self.assertEqual({t["name"] for t in tools["result"]["tools"]}, {"search_context", "get_context", "list_context"})
+        res = call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "search_context", "arguments": {"query": "grill plan"}}}, self.mbp)[1]["result"]
+        hits = json.loads(res["content"][0]["text"])
+        self.assertEqual(hits[0]["id"], iid)
+        self.assertNotIn("content", hits[0])
+        got = call(self.url + "/mcp", "POST", {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "get_context", "arguments": {"id": iid, "max_chars": 200}}}, self.mbp)[1]["result"]
+        self.assertIn("truncated", got["content"][0]["text"])
+
+    def test_cluster_prompts(self):
+        prompts = server.cluster_prompts(os.path.join(ROOT, "agents"))
+        self.assertIn("homelab-agents/agents/router.py", prompts)
+        server.PROMPTS_DIR = os.path.join(ROOT, "agents")
+        server.index_cluster(self.store)
+        rows = self.store.list_items(host="cluster")
+        self.assertTrue(rows and all(r["readonly"] and r["kind"] == "prompt" for r in rows))
+
+
+# -- daemon end to end ---------------------------------------------------------------------------------------
+class Daemon(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        ctxsync.HOME = self.home
+        ctxsync.BACKUPS = os.path.join(self.home, ".claude", "context-backups")
+        self.mem = os.path.join(self.home, ".claude/projects/-p/memory")
+        os.makedirs(self.mem)
+        os.makedirs(os.path.join(self.home, ".claude/skills/grill-me"))
+        self.w("~/.claude/skills/grill-me/SKILL.md", SKILL)
+        self.w("~/.claude/projects/-p/memory/p.md", MEM)
+        self.w("~/.claude/projects/-p/memory/MEMORY.md", "- [PVE](p.md) — version\n- [Other](o.md) — x\n")
+        self.w("~/.claude/CLAUDE.md", f"# rules\nkey {FAKE_KEY}\n")  # blocked: must never be uploaded
+        self.w("~/.claude/settings.json", "{}")  # not context
+        self.store = MemStore(HashEmbedder())
+        self.srv, url = serve(self.store)
+        self.c = ctxsync.Client(url, "mbp", server.host_token("mbp", "sync-secret"))
+
+    def tearDown(self):
+        self.srv.shutdown()
+        os.environ["HOME"] = self.old_home or ""
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def w(self, rel, text):
+        p = os.path.join(self.home, rel[2:])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(text)
+
+    def r(self, rel):
+        return open(os.path.join(self.home, rel[2:])).read()
+
+    def item(self, path):
+        return next(i for i in self.store.list_items() if i["path"] == path)
+
+    def test_end_to_end(self):
+        r = ctxsync.once(self.c, [])
+        self.assertEqual(r["files"], 4)
+        blocked = self.item("~/.claude/CLAUDE.md")
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIsNone(self.store.get_item(blocked["id"])["content"])
+        self.assertEqual(ctxsync.once(self.c, [])["uploaded"], 0)  # nothing changed
+
+        # edit in the dashboard -> written on the host, old version backed up, re-indexed
+        it = self.item("~/.claude/projects/-p/memory/p.md")
+        self.store.create_op(it["id"], "update", MEM + "Edited.\n", it["sha"])
+        ctxsync.once(self.c, [])
+        self.assertTrue(self.r("~/.claude/projects/-p/memory/p.md").endswith("Edited.\n"))
+        self.assertTrue(any("p.md" in f for _, _, fs in os.walk(ctxsync.BACKUPS) for f in fs))
+        self.assertEqual(self.store.get_item(it["id"])["ops"][0]["state"], "done")
+        ctxsync.once(self.c, [])
+        self.assertIn("Edited.", self.store.get_item(it["id"])["content"])
+
+        # conflict: the file changed on the host after the edit was made
+        it = self.item("~/.claude/projects/-p/memory/p.md")
+        self.store.create_op(it["id"], "update", "replaced\n", it["sha"])
+        self.w("~/.claude/projects/-p/memory/p.md", MEM + "changed locally\n")
+        ctxsync.once(self.c, [])
+        self.assertIn("changed locally", self.r("~/.claude/projects/-p/memory/p.md"))
+        self.assertEqual(self.store.get_item(it["id"])["ops"][0]["state"], "conflict")
+
+        # delete a memory: file moved to backups, its MEMORY.md line removed
+        ctxsync.once(self.c, [])
+        it = self.item("~/.claude/projects/-p/memory/p.md")
+        self.store.create_op(it["id"], "delete", None, it["sha"])
+        ctxsync.once(self.c, [])
+        self.assertFalse(os.path.exists(os.path.join(self.mem, "p.md")))
+        self.assertEqual(self.r("~/.claude/projects/-p/memory/MEMORY.md"), "- [Other](o.md) — x\n")
+        ctxsync.once(self.c, [])
+        self.assertFalse(any(i["path"].endswith("/p.md") for i in self.store.list_items()))
+
+        # delete a skill: the whole folder goes to backups
+        it = self.item("~/.claude/skills/grill-me/SKILL.md")
+        self.store.create_op(it["id"], "delete", None, it["sha"])
+        ctxsync.once(self.c, [])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude/skills/grill-me")))
+
+    def test_rejects_forged_op_paths(self):
+        files = ctxsync.collect([])
+        for path in ("~/.ssh/authorized_keys", "~/.claude/settings.json", "/etc/hosts"):
+            state, _ = ctxsync.apply_op({"id": 9, "action": "delete", "path": path, "base_sha": "x"}, files)
+            self.assertEqual(state, "failed", path)
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".claude/settings.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()
