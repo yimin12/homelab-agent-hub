@@ -6,7 +6,7 @@ RUN python3 -m venv /venv && /venv/bin/pip install -q --no-cache-dir -r /tmp/req
     /venv/bin/python -c "from fastembed import TextEmbedding; \
 TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_dir='/models')" && \
     chmod -R a+rX /models && \
-    /venv/bin/pip uninstall -y -q pip setuptools wheel 2>/dev/null || true
+    (/venv/bin/pip uninstall -y -q pip setuptools wheel 2>/dev/null || true)
 
 FROM python:3.13-slim
 RUN (python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null || true) && \

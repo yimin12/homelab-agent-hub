@@ -4,6 +4,8 @@ Callers and their credentials:
   * host sync daemons (ctxsync/) and MCP clients on a host: `Authorization: Bearer HMAC(SYNC_SECRET, host)`
     plus `X-Ctx-Host: <host>`. They arrive through the internal gateway at context.dev.example.com, which
     routes only /api/sync/ and /mcp and sets X-Ctx-Via.
+  * MCP: a host listed in CTX_MCP_FULL_READ (default mbp) reads every host's entries; any other host
+    only its own and the cluster prompts. Text from a host other than the caller is wrapped as untrusted.
   * the dashboard backend (in-cluster): `X-Ctx-Token: ADMIN_TOKEN` on /api/admin/*. Anything carrying
     X-Ctx-Via is answered 404 there, so the admin API is unreachable from the gateway even with the token.
 
@@ -28,6 +30,7 @@ from .store import MemStore, OpError, PgStore
 
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+MCP_FULL_READ = {h.strip() for h in os.environ.get("CTX_MCP_FULL_READ", "mbp").split(",") if h.strip()}
 HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 MAX_BODY = 8 * 1024 * 1024
 PROMPTS_DIR = os.environ.get("CTX_PROMPTS_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents"))
@@ -93,8 +96,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
-            raise ValueError("body too large")
+        if n < 0 or n > MAX_BODY:
+            raise ValueError("bad body length")
         raw = self.rfile.read(n) if n else b"{}"
         return json.loads(raw or b"{}")
 
@@ -114,6 +117,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # -- routing ---------------------------------------------------------------------------------------------
     def route(self, method):
+        # Keep-alive only when no body can be left unread: chunked bodies are refused, and any request that
+        # carries a body (or a length we do not accept) closes after the answer. Otherwise unread bytes would
+        # be parsed as a next request without the gateway's X-Ctx-Via header (develop.md 24 has the same rule).
+        if "Transfer-Encoding" in self.headers:
+            self.close_connection = True
+            return self.send(400, {"error": "transfer-encoding not supported"})
+        lengths = self.headers.get_all("Content-Length") or []
+        if method != "GET" or len(lengths) > 1 or (lengths and lengths[0].strip() != "0"):
+            self.close_connection = True
+        if len(lengths) > 1:
+            return self.send(400, {"error": "bad body length"})
         u = urllib.parse.urlsplit(self.path)
         path, q = u.path, {k: v[-1] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
@@ -146,9 +160,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.route("POST")
-
-    def do_DELETE(self):
-        self.route("DELETE")
 
     # -- sync ------------------------------------------------------------------------------------------------
     def sync(self, method, sub, host):
@@ -210,22 +221,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  str(b.get("actor", ""))[:80])
             log(f"op {op['id']} {op['action']} {op['host']}:{op['path']} by {op['actor']}")
             return self.send(201, {k: op[k] for k in ("id", "action", "state", "host", "path")})
-        m = re.fullmatch(r"ops/(\d+)", sub)
-        if method == "DELETE" and m:
-            return self.send(200, {"ok": STORE.cancel_op(int(m.group(1)))})
+        m = re.fullmatch(r"ops/(\d+)/cancel", sub)
+        if method == "POST" and m:
+            actor = str(self.body().get("actor", ""))[:80]
+            if not STORE.cancel_op(int(m.group(1)), actor):
+                return self.send(409, {"error": "this edit is no longer waiting (already done or cancelled)"})
+            return self.send(200, {"ok": True})
         return self.send(404, {"error": "not found"})
 
     # -- MCP -------------------------------------------------------------------------------------------------
     def mcp(self, method):
-        if not (self.sync_host() or self.admin()):
+        host = self.sync_host()
+        if not (host or self.admin()):
             return self.send(401, {"error": "unauthorised"})
+        # Which hosts' content this caller may read: hosts in CTX_MCP_FULL_READ (default mbp) read every
+        # host; others (orca agents, which handle third-party text) read only their own files and the
+        # cluster prompts. Content from another host comes back marked untrusted.
+        caller = mcp.Caller(host or "admin", None if (not host or host in MCP_FULL_READ) else {host, "cluster"})
         if method != "POST":
             return self.send(405, {"error": "POST only (no SSE stream)"})
         msg = self.body()
         if isinstance(msg, list):
-            out = [r for r in (mcp.handle(STORE, m) for m in msg) if r is not None]
+            out = [r for r in (mcp.handle(STORE, m, caller) for m in msg) if r is not None]
         else:
-            out = mcp.handle(STORE, msg)
+            out = mcp.handle(STORE, msg, caller)
         if out is None or out == []:
             return self.send(202)
         return self.send(200, out)

@@ -190,17 +190,18 @@ class MemStore:
             op = self.ops.get(op_id)
             if not op or op["host"] != host or state not in OP_FINAL[:3]:
                 return False
-            if op["state"] != "pending":
-                return True  # retried report: already recorded
-            op.update(state=state, result=str(result)[:500], done_at=time.time())
-            return True
+            if op["state"] == "cancelled":  # cancelled after the host had it: what happened on disk wins
+                op.update(state=state, result=("(after cancel) " + str(result))[:500], done_at=time.time())
+            elif op["state"] == "pending":
+                op.update(state=state, result=str(result)[:500], done_at=time.time())
+            return True  # otherwise a retried report: already recorded
 
-    def cancel_op(self, op_id):
+    def cancel_op(self, op_id, actor=""):
         with self.lock:
             op = self.ops.get(op_id)
             if not op or op["state"] != "pending":
                 return False
-            op.update(state="cancelled", done_at=time.time())
+            op.update(state="cancelled", result=f"cancelled by {actor}"[:500], done_at=time.time())
             return True
 
 
@@ -232,7 +233,7 @@ def _vec(v):
 
 class PgStore:
     ITEM_COLS = ("id, host, path, kind, name, description, scope, sha, bytes, tokens, resident_tokens, status, "
-                 "readonly, mtime, extract(epoch from indexed_at) AS indexed_at")
+                 "readonly, mtime, extract(epoch from indexed_at)::float8 AS indexed_at")
 
     def __init__(self, dsn, embedder):
         import psycopg
@@ -321,8 +322,8 @@ class PgStore:
             f"WITH best AS (SELECT DISTINCT ON (c.item_id) c.item_id, c.text, 1 - (c.embedding <=> %(v)s::vector) AS sim "
             "FROM chunks c ORDER BY c.item_id, c.embedding <=> %(v)s::vector) "
             f"SELECT {', '.join('i.' + x.strip() for x in self.ITEM_COLS.split(',') if 'extract' not in x)}, "
-            "extract(epoch from i.indexed_at) AS indexed_at, b.text AS snippet, "
-            "b.sim + CASE WHEN (i.name || ' ' || i.description) ILIKE %(like)s THEN 0.15 ELSE 0 END AS score "
+            "extract(epoch from i.indexed_at)::float8 AS indexed_at, b.text AS snippet, "
+            "(b.sim + CASE WHEN (i.name || ' ' || i.description) ILIKE %(like)s THEN 0.15 ELSE 0 END)::float8 AS score "
             "FROM best b JOIN items i ON i.id = b.item_id "
             "WHERE (%(k)s::text IS NULL OR i.kind = %(k)s) AND (%(h)s::text IS NULL OR i.host = %(h)s) "
             "ORDER BY score DESC LIMIT %(n)s",
@@ -343,7 +344,7 @@ class PgStore:
                 h["resident_by_scope"][r["scope"]] = h["resident_by_scope"].get(r["scope"], 0) + int(r["rt"])
                 if r["scope"] == "global":
                     h["resident_global"] += int(r["rt"])
-        for r in self._q("SELECT host, extract(epoch from last_seen) AS ls FROM hosts"):
+        for r in self._q("SELECT host, extract(epoch from last_seen)::float8 AS ls FROM hosts"):
             out.setdefault(r["host"], {"items": 0, "tokens": 0, "resident_global": 0, "by_kind": {},
                                        "resident_by_scope": {}})["last_seen"] = float(r["ls"])
         return out
@@ -377,11 +378,13 @@ class PgStore:
         o = self._q("SELECT host, state FROM ops WHERE id = %s", (op_id,), one=True)
         if not o or o["host"] != host:
             return False
-        self._q("UPDATE ops SET state = %s, result = %s, done_at = now() WHERE id = %s AND state = 'pending'",
-                (state, str(result)[:500], op_id))
+        # A cancel that came after the host had fetched the op loses: what happened on disk wins.
+        self._q("UPDATE ops SET state = %s, result = CASE WHEN state = 'cancelled' THEN left('(after cancel) ' || %s, 500) "
+                "ELSE %s END, done_at = now() WHERE id = %s AND state IN ('pending', 'cancelled')",
+                (state, str(result)[:500], str(result)[:500], op_id))
         return True
 
-    def cancel_op(self, op_id):
-        r = self._q("UPDATE ops SET state = 'cancelled', done_at = now() WHERE id = %s AND state = 'pending' RETURNING id",
-                    (op_id,), one=True)
+    def cancel_op(self, op_id, actor=""):
+        r = self._q("UPDATE ops SET state = 'cancelled', result = %s, done_at = now() WHERE id = %s AND state = 'pending' "
+                    "RETURNING id", (f"cancelled by {actor}"[:500], op_id), one=True)
         return bool(r)

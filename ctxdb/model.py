@@ -44,6 +44,7 @@ SECRET_RE = re.compile(
     r"|xox[abpr]-[A-Za-z0-9-]{20,}|xapp-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}"
     r"|hvs\.[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}"
+    r"|tskey-[A-Za-z0-9-]{16,}|AGE-SECRET-KEY-1[0-9A-Z]{20,}|PVEAPIToken=\S+|xprv[0-9A-Za-z]{50,}"
     r"|(?i:(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\"]?[A-Za-z0-9+/_\-]{16,})"
 )
 
@@ -112,7 +113,7 @@ def scope_of(path):
         return m.group(1).replace("-Users-", "~").replace("-", "/")[-60:]
     if re.match(r"^~/(\.claude/(CLAUDE\.md|agents/|skills/)|AGENTS\.md$|CLAUDE\.md$|\.codex/)", path):
         return "global"
-    parts = path[2:].split("/")
+    parts = (path[2:] if path.startswith("~/") else path).split("/")
     return "/".join(parts[:-1]) if len(parts) > 1 else "global"
 
 
@@ -148,8 +149,9 @@ def describe(path, text, kind=None):
             "tokens": estimate_tokens(text), "resident_tokens": resident}
 
 
-def chunks(text, size=1200, overlap=150):
-    """Split on markdown headings, then pack paragraphs into chunks of about `size` characters."""
+def chunks(text, size=450, overlap=80):
+    """Split on markdown headings, then pack paragraphs into chunks of about `size` characters. Small on
+    purpose: the embedding model reads only its first 128 tokens of each chunk."""
     text = (text or "").strip()
     if not text:
         return []
