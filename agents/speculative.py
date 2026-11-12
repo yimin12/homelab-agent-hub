@@ -41,9 +41,18 @@ End EVERY answer with one line of JSON, nothing after it:
 ready = test added and fix done; progress = still working; dropped = not reproducible / not small / unclear."""
 
 
+# Set by git for hooks (and by a caller's own git): would point every git command here at that repository
+# instead of the sandbox in cwd. Never set in a worker pod; a pre-push hook running the tests sets them.
+GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_PREFIX")
+
+
+def clean_env(**extra):
+    return {**{k: v for k, v in os.environ.items() if k not in GIT_ENV}, **extra}
+
+
 def sh(cmd, cwd, timeout=TEST_TIMEOUT):
     """Run a fixed command (the repo's test command from the hub's own table, or git). -> (rc, tail)."""
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")  # no .pyc files showing up as "changes"
+    env = clean_env(PYTHONDONTWRITEBYTECODE="1")  # no .pyc files showing up as "changes"
     try:
         p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
                            timeout=timeout, stdin=subprocess.DEVNULL, env=env)
@@ -56,7 +65,7 @@ def show(repo, rev, path):
     """Full content of path at rev, or None if it is not there (or not UTF-8 text)."""
     try:
         p = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=repo, capture_output=True, timeout=30,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, env=clean_env())
     except subprocess.TimeoutExpired:
         return None
     if p.returncode:

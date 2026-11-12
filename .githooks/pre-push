@@ -13,8 +13,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     echo "pre-push: $base is not available locally; reviewing the whole tree"
     base=$zero
   fi
-  # Pushes that only touch deploy/ (image bumps) need no CI.
-  if [ "$base" != "$zero" ] && [ -z "$(git diff --name-only "$base" "$local_sha" -- . ':!deploy')" ]; then
+  # Pushes that only touch deploy/ or deploy-context/ (image bumps) need no CI.
+  if [ "$base" != "$zero" ] && [ -z "$(git diff --name-only "$base" "$local_sha" -- . ':!deploy' ':!deploy-context')" ]; then
     continue
   fi
   echo "pre-push: running CI for $remote_ref"

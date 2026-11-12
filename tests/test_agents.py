@@ -629,7 +629,8 @@ class Review4(unittest.TestCase):
             with open(os.path.join(repo, "scripts", name), "w") as f:
                 f.write(f'#!/bin/sh\necho "{name} $*" >> calls.log\n')
             os.chmod(os.path.join(repo, "scripts", name), 0o755)
-        run = lambda *a, **k: subprocess.run(a, cwd=repo, capture_output=True, text=True, **k)  # noqa: E731
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # hook env must not reach this repo
+        run = lambda *a, **k: subprocess.run(a, cwd=repo, capture_output=True, text=True, env=env, **k)  # noqa: E731
         run("git", "init", "-q")
         run("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
         head = run("git", "rev-parse", "HEAD").stdout.strip()

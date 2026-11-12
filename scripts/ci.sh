@@ -3,6 +3,9 @@
 # with a fake model, and (locally, CI_DOCKER=1) the Docker image. Exits non-zero on any failure.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# A git hook (pre-push) exports GIT_DIR and friends, which would point the tests' own throwaway repos
+# (git init in a temp dir) at this repository instead; in a worktree that breaks them.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX
 step() { printf '\n\033[1;35m▶ %s\033[0m\n' "$*"; }
 
 step "unit tests"
