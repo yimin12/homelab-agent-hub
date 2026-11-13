@@ -149,7 +149,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, {"error": "not found"})
         except OpError as exc:
             return self.send(409, {"error": str(exc)})
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:  # malformed JSON shapes: the caller's fault
             return self.send(400, {"error": str(exc)[:200]})
         except Exception:  # noqa: BLE001
             traceback.print_exc()

@@ -20,6 +20,7 @@ Config (environment, or ~/.config/ctxsync/env with KEY=VALUE lines):
 Token: macOS Keychain service "homelab-context-sync" (account = CTX_HOST), else ~/.config/ctxsync/token
 (mode 0600).
 """
+import fcntl
 import glob
 import json
 import os
@@ -111,10 +112,16 @@ def collect(project_roots):
             st = os.stat(p)
             with open(p, "rb") as fh:
                 raw = fh.read(model.MAX_BYTES + 1)
-            text = raw.decode("utf-8")
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             continue
-        blocked = len(raw) > model.MAX_BYTES or model.looks_secret(text)
+        # Too large, not UTF-8 or credential-like: listed as blocked (visible in the dashboard), content stays here.
+        try:
+            text = raw.decode("utf-8") if len(raw) <= model.MAX_BYTES else ""
+        except UnicodeDecodeError:
+            text = ""
+        blocked = not text and bool(raw) or model.looks_secret(text)
+        if blocked:
+            text = raw.decode("utf-8", "replace")
         files[r] = {"path": r, "abs": p, "sha": model.sha(text), "bytes": len(raw), "mtime": st.st_mtime,
                     "blocked": blocked, "text": None if blocked else text}
     return files
@@ -214,6 +221,14 @@ class Client:
 
 
 def once(client, roots):
+    # One pass at a time per host (the daemon and a manual `once` could otherwise both apply the same op).
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(os.path.join(CONF_DIR, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _once(client, roots)
+
+
+def _once(client, roots):
     files = collect(roots)
     man = [{k: f[k] for k in ("path", "sha", "bytes", "mtime", "blocked")} for f in files.values()]
     resp = client.post("/api/sync/manifest", {"version": VERSION, "files": man})

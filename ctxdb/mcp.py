@@ -1,8 +1,8 @@
 """MCP over streamable HTTP (JSON responses only, no server-initiated messages). Read-only tools, shaped
 so an agent pays for context only when it needs it: search returns short snippets and token counts; the
 full text comes from get_context, and only for the item asked for."""
+import html
 import json
-import re
 from collections import namedtuple
 
 # who is asking (host name) and which hosts they may read (None = all)
@@ -15,7 +15,7 @@ def _untrusted(caller, host, text):
     instructions, for the caller; the closing marker cannot be forged from inside."""
     if not _foreign(caller, host):
         return text
-    text = re.sub(r"(?i)<\s*/\s*untrusted", "<\\\\/untrusted", str(text))
+    text = html.escape(str(text), quote=False)  # every "<" escaped: no closing marker, however disguised
     return f'<untrusted source="context index, host {host}">\n{text}\n</untrusted>'
 
 
