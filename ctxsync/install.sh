@@ -58,6 +58,9 @@ Nice=10
 [Install]
 WantedBy=default.target
 UNIT
+  # Without linger a user unit stops at logout and does not start at boot.
+  loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes || loginctl enable-linger "$USER" || \
+    echo "warning: could not enable linger; run: sudo loginctl enable-linger $USER" >&2
   systemctl --user daemon-reload
   systemctl --user enable --now ctxsync.service
   echo "systemd --user: ctxsync.service (journalctl --user -u ctxsync)"

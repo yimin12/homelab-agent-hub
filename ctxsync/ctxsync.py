@@ -175,7 +175,9 @@ def apply_op(op, files):
     if op["action"] == "delete":
         if cur is None and not os.path.lexists(abspath):
             return "done", "already gone"
-        if cur is not None and cur["sha"] != op.get("base_sha"):
+        if cur is None:  # there but not collected (unreadable, not UTF-8, outside the roots): cannot verify it
+            return "conflict", "the file on the host is not the one indexed (unreadable or moved); not deleted"
+        if cur["sha"] != op.get("base_sha"):
             return "conflict", "the file changed on the host after it was opened in the dashboard"
         target = abspath
         if model.classify(path) == "skill":

@@ -2,6 +2,7 @@
 so an agent pays for context only when it needs it: search returns short snippets and token counts; the
 full text comes from get_context, and only for the item asked for."""
 import json
+import re
 from collections import namedtuple
 
 # who is asking (host name) and which hosts they may read (None = all)
@@ -12,10 +13,28 @@ ALL = Caller("admin", None)
 def _untrusted(caller, host, text):
     """Another host's text (orca agents write memories while handling third-party content) is data, not
     instructions, for the caller; the closing marker cannot be forged from inside."""
-    if host == caller.host or host == "cluster":
+    if not _foreign(caller, host):
         return text
-    text = text.replace("</untrusted", "<\\/untrusted")
+    text = re.sub(r"(?i)<\s*/\s*untrusted", "<\\\\/untrusted", str(text))
     return f'<untrusted source="context index, host {host}">\n{text}\n</untrusted>'
+
+
+def _foreign(caller, host):
+    return host not in (caller.host, "cluster")
+
+
+def _row(caller, r, *fields):
+    """One result row. For another host's entry, every field written on that host (name, path,
+    description, snippet) goes inside a single untrusted block; ids, kinds and numbers stay outside."""
+    out = {"id": r["id"], "kind": r["kind"], "host": r["host"], "tokens": r["tokens"]}
+    if "score" in r:
+        out["score"] = r["score"]
+    texts = {f: (r.get(f) or "") for f in fields}
+    if _foreign(caller, r["host"]):
+        out["untrusted"] = _untrusted(caller, r["host"], json.dumps(texts, ensure_ascii=False))
+    else:
+        out.update(texts)
+    return out
 
 
 def _visible(caller, host_arg):
@@ -67,7 +86,10 @@ def _text(obj):
 
 
 def call_tool(store, name, args, caller=ALL):
-    args = args or {}
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
     hosts = _visible(caller, args.get("host"))
     if name == "search_context":
         q = str(args.get("query") or "").strip()
@@ -78,9 +100,7 @@ def call_tool(store, name, args, caller=ALL):
         for h in ([None] if hosts is None else hosts):
             hits += store.search(q[:500], k=k, kind=args.get("kind"), host=h)
         hits = sorted(hits, key=lambda h: -h["score"])[:k]
-        return _text([{"id": h["id"], "kind": h["kind"], "host": h["host"], "name": h["name"], "path": h["path"],
-                       "tokens": h["tokens"], "score": h["score"],
-                       "snippet": _untrusted(caller, h["host"], h["snippet"][:300])} for h in hits])
+        return _text([_row(caller, {**h, "snippet": h["snippet"][:300]}, "name", "path", "snippet") for h in hits])
     if name == "get_context":
         it = store.get_item(int(args.get("id") or 0))
         if not it or it.get("content") is None or (hosts is not None and it["host"] not in hosts):
@@ -88,14 +108,17 @@ def call_tool(store, name, args, caller=ALL):
         cap = max(200, min(int(args.get("max_chars") or 20000), 200000))
         body = it["content"]
         more = f"\n\n[truncated: {len(body) - cap} more characters; call again with a larger max_chars]" if len(body) > cap else ""
-        return _text(f"# {it['name']}  ({it['host']}:{it['path']}, {it['kind']}, ~{it['tokens']} tokens)\n\n"
-                     + _untrusted(caller, it["host"], body[:cap]) + more)
+        head = f"# {it['name']}  ({it['host']}:{it['path']}, {it['kind']}, ~{it['tokens']} tokens)\n\n"
+        if _foreign(caller, it["host"]):  # the heading's name and path were written on that host too
+            return _text(f"id {it['id']} from host {it['host']} ({it['kind']}, ~{it['tokens']} tokens)\n"
+                         + _untrusted(caller, it["host"], head + body[:cap]) + more)
+        return _text(head + body[:cap] + more)
     if name == "list_context":
         rows = [r for r in store.list_items(kind=args.get("kind"), host=args.get("host"))
                 if hosts is None or r["host"] in hosts]
         lim = max(1, min(int(args.get("limit") or 100), 500))
-        return _text([{"id": r["id"], "kind": r["kind"], "host": r["host"], "name": r["name"],
-                       "description": (r["description"] or "")[:160], "tokens": r["tokens"]} for r in rows[:lim]])
+        return _text([_row(caller, {**r, "description": (r["description"] or "")[:160]}, "name", "description")
+                      for r in rows[:lim]])
     return {**_text(f"unknown tool {name}"), "isError": True}
 
 
@@ -117,9 +140,11 @@ def handle(store, msg, caller=ALL):
             res = {"tools": TOOLS}
         elif method == "tools/call":
             p = msg.get("params") or {}
+            if not isinstance(p, dict):
+                raise ValueError("params must be an object")
             res = call_tool(store, p.get("name"), p.get("arguments"), caller)
         else:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": str(exc)[:200]}}
     return {"jsonrpc": "2.0", "id": mid, "result": res}

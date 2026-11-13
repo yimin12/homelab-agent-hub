@@ -1,7 +1,7 @@
 """context-api: the agent context index (develop.md 30). One process, standard-library HTTP.
 
 Callers and their credentials:
-  * host sync daemons (ctxsync/) and MCP clients on a host: `Authorization: Bearer HMAC(SYNC_SECRET, host)`
+  * host sync daemons (ctxsync/) and MCP clients on a host: `Authorization: Bearer HMAC-SHA256(SYNC_SECRET, "ctx-host:" + host)` (hex)
     plus `X-Ctx-Host: <host>`. They arrive through the internal gateway at context.dev.example.com, which
     routes only /api/sync/ and /mcp and sets X-Ctx-Via.
   * MCP: a host listed in CTX_MCP_FULL_READ (default mbp) reads every host's entries; any other host

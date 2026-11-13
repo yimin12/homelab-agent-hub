@@ -124,8 +124,8 @@ class MemStore:
             if not it:
                 return None
             out = _row_public(it, content=True)
-            out["ops"] = sorted((dict(o) for o in self.ops.values() if o["item_id"] == iid),
-                                key=lambda o: -o["id"])[:10]
+            out["ops"] = sorted(({k: v for k, v in o.items() if k != "content"} for o in self.ops.values()
+                                 if o["item_id"] == iid), key=lambda o: -o["id"])[:10]
             return out
 
     def search(self, query, k=5, kind=None, host=None):
@@ -313,7 +313,9 @@ class PgStore:
         if not r:
             return None
         r = dict(r)
-        r["ops"] = [self._op_out(o) for o in self._q("SELECT * FROM ops WHERE item_id = %s ORDER BY id DESC LIMIT 10", (iid,))]
+        r["ops"] = [self._op_out(o) for o in self._q(
+            "SELECT id, item_id, host, path, kind, action, base_sha, state, result, actor, created, done_at FROM ops "
+            "WHERE item_id = %s ORDER BY id DESC LIMIT 10", (iid,))]
         return r
 
     def search(self, query, k=5, kind=None, host=None):

@@ -59,8 +59,10 @@ def classify(path):
 
 def safe_path(path):
     """A path the index may name and the host may write: under ~, no traversal, a known kind."""
-    return (isinstance(path, str) and path.startswith("~/") and "/../" not in path + "/" and "\x00" not in path
-            and "//" not in path and classify(path) is not None)
+    if not (isinstance(path, str) and path.startswith("~/") and "\x00" not in path):
+        return False
+    segs = path[2:].split("/")
+    return all(seg not in ("", ".", "..") for seg in segs) and classify(path) is not None
 
 
 def sha(text):
