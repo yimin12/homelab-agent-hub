@@ -71,6 +71,8 @@ class MemStore:
                     self._put(host, e["path"], None, e, status="blocked")
                 elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                     need.append(e["path"])
+                elif it["scope"] != model.scope_of(e["path"]):  # rule changed since indexing; no re-embed needed
+                    it["scope"] = model.scope_of(e["path"])
             for iid, it in list(self.items.items()):
                 if it["host"] == host and it["path"] not in seen:
                     self.items.pop(iid)
@@ -260,7 +262,7 @@ class PgStore:
 
     def manifest(self, host, entries):
         paths = [e["path"] for e in entries]
-        cur = {r["path"]: r for r in self._q("SELECT path, sha, status FROM items WHERE host = %s", (host,))}
+        cur = {r["path"]: r for r in self._q("SELECT path, sha, status, scope FROM items WHERE host = %s", (host,))}
         need = []
         for e in entries:
             it = cur.get(e["path"])
@@ -269,6 +271,9 @@ class PgStore:
                     self._put(host, e["path"], None, e, status="blocked")
             elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                 need.append(e["path"])
+            if it and it["scope"] != model.scope_of(e["path"]):  # rule changed since indexing; no re-embed needed
+                self._q("UPDATE items SET scope = %s WHERE host = %s AND path = %s",
+                        (model.scope_of(e["path"]), host, e["path"]))
         self._q("DELETE FROM items WHERE host = %s AND NOT (path = ANY(%s))", (host, paths))
         return need
 

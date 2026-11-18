@@ -112,7 +112,10 @@ def scope_of(path):
     """'global' for user-level files, otherwise the project the file belongs to."""
     m = re.match(r"^~/\.claude/projects/([^/]+)/", path)
     if m:
-        return m.group(1).replace("-Users-", "~").replace("-", "/")[-60:]
+        # Claude Code names the folder after the project path with every "/", "." and "-" turned into "-", so
+        # it cannot be decoded back (".../demo-finance" and ".../mch/brain" look the same). Keep the key as it
+        # is, without the home-directory prefix: "-Users-me-project-demo-finance" -> "project-demo-finance".
+        return re.sub(r"^-(Users|home)-[^-]+-", "", m.group(1))[-60:] or "global"
     if re.match(r"^~/(\.claude/(CLAUDE\.md|agents/|skills/)|AGENTS\.md$|CLAUDE\.md$|\.codex/)", path):
         return "global"
     parts = (path[2:] if path.startswith("~/") else path).split("/")

@@ -50,6 +50,11 @@ class Model(unittest.TestCase):
         self.assertEqual(c("~/.claude/projects/-Users-a-project-x/memory/foo.md"), "memory")
         self.assertEqual(c("~/project/homelab/CLAUDE.md"), "instructions")
         self.assertEqual(model.scope_of("homelab-agents/agents/router.py"), "homelab-agents/agents")
+        # Claude Code's project folder name is not decodable: keep it, minus the home prefix (macOS and Linux).
+        self.assertEqual(model.scope_of("~/.claude/projects/-Users-me-project-demo-finance/memory/a.md"),
+                         "project-demo-finance")
+        self.assertEqual(model.scope_of("~/.claude/projects/-home-user-projects-vedio-converter/memory/MEMORY.md"),
+                         "projects-vedio-converter")
         self.assertEqual(c("~/project/vc/.claude/agents/a.md"), "agent")
         for bad in ("~/.ssh/config", "~/.claude/settings.json", "~/project/x/README.md", "~/.claude/skills/x/ref.md"):
             self.assertIsNone(c(bad), bad)
@@ -111,6 +116,16 @@ class StoreSuite:
         self.assertEqual((it["name"], it["kind"], it["content"]), ("grill-me", "skill", SKILL))
         s.manifest("mbp", [])
         self.assertIsNone(s.get_item(iid))
+
+    def test_manifest_heals_scope_without_reupload(self):
+        s, p, body = self.s, "~/.claude/projects/-Users-me-project-demo-finance/memory/a.md", "---\nname: a\n---\nhi\n"
+        iid = s.upsert("mbp", p, body)
+        if hasattr(s, "items"):  # an item indexed under the old rule
+            s.items[iid]["scope"] = "~me/project/mch/brain"
+        else:
+            s._q("UPDATE items SET scope = %s WHERE id = %s", ("~me/project/mch/brain", iid))
+        self.assertEqual(s.manifest("mbp", [{"path": p, "sha": model.sha(body)}]), [])
+        self.assertEqual(s.get_item(iid)["scope"], "project-demo-finance")
 
     def test_blocked_never_has_content(self):
         s = self.s
