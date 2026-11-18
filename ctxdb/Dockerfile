@@ -9,7 +9,9 @@ TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cac
     (/venv/bin/pip uninstall -y -q pip setuptools wheel 2>/dev/null || true)
 
 FROM python:3.13-slim
-RUN (python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null || true) && \
+# Debian security updates (the base image lags; Trivy gates fixable HIGH/CRITICAL, e.g. zlib1g in 2026-11).
+RUN apt-get update -qq && apt-get upgrade -y -qq --no-install-recommends && rm -rf /var/lib/apt/lists/* && \
+    (python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null || true) && \
     rm -rf /usr/local/lib/python3.*/ensurepip /usr/local/bin/pip* && \
     useradd -u 10001 -M -d /nonexistent ctx
 COPY --from=build /venv /venv
