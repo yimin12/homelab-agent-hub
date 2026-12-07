@@ -159,6 +159,7 @@ class SocketMode:
         self.app_token, self.bot_token, self.on_event, self.log = app_token, bot_token, on_event, log
         self.bot_user = self.team = None
         self.lock = threading.Lock()
+        self.on_interactive = None  # set by the hub: button presses (block_actions), e.g. benefit reminders
 
     def _connect(self):
         r = api("apps.connections.open", self.app_token, {})
@@ -208,6 +209,14 @@ class SocketMode:
             env = json.loads(payload)
             if env.get("type") == "disconnect":
                 return
+            if env.get("type") == "interactive":
+                # Ack first (Slack wants it within 3 s), then handle it off this thread: the handler calls
+                # other services and Slack. A lost press is safe: the button is still there to press again.
+                if env.get("envelope_id"):
+                    sock.sendall(encode_frame(json.dumps({"envelope_id": env["envelope_id"]})))
+                if self.on_interactive:
+                    threading.Thread(target=self._interactive, args=(env.get("payload") or {},), daemon=True).start()
+                continue
             if env.get("type") == "events_api" and is_external(env, self.team):
                 user = ((env.get("payload") or {}).get("event") or {}).get("user")
                 self.log(f"slack: ignored a message from external (Slack Connect) user {user}")
@@ -216,6 +225,12 @@ class SocketMode:
                 self.on_event(*ev)  # stored first: if this raises we do not ack, and Slack retries
             if env.get("envelope_id"):
                 sock.sendall(encode_frame(json.dumps({"envelope_id": env["envelope_id"]})))
+
+    def _interactive(self, payload):
+        try:
+            self.on_interactive(payload)
+        except Exception as err:  # noqa: BLE001 - one bad press must not take the connection down
+            self.log("slack: interactive handler failed:", type(err).__name__, str(err)[:120])
 
     def run_forever(self):
         try:

@@ -14,14 +14,14 @@ oauth_config:
     bot:
       - channels:history    # messages in public channels the bot is in (#agents)
       - im:history          # direct messages to the bot
-      - chat:write          # replies (in the same thread)
+      - chat:write          # replies (in the same thread), benefit reminders and their in-place updates
 settings:
   event_subscriptions:
     bot_events:
       - message.channels    # also covers @mentions; no app_mention, it would duplicate them
       - message.im
   interactivity:
-    is_enabled: false
+    is_enabled: true      # buttons in the benefit reminders (Socket Mode delivers them; no request URL)
   org_deploy_enabled: false
   socket_mode_enabled: true
   token_rotation_enabled: false

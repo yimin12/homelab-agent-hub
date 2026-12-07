@@ -37,6 +37,21 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 - Messages from other workspaces (Slack Connect, `user_team` ≠ our team) are always ignored.
 - The dashboard is reached only through the dashboard's own login.
 
+## Card benefit reminders (Slack)
+
+`agents/benefits.py`: every day at 20:00 America/New_York the hub posts one message to
+`SLACK_BENEFITS_CHANNEL` with the card credits not used yet this period, offers already added to a card and
+not used, and new offers that could be added (the first 10, the rest counted). Data and writes live in
+Demo Finance API: the hub calls only its service port
+`FB_SERVICE_URL` (`http://finance.example.invalid:8081`, `Authorization: Bearer FB_SERVICE_TOKEN`), never the rest of
+its API. Buttons: 「已使用」 records the credit's remaining amount or marks the offer used, 「已加到卡上」 marks a
+new offer added; the line is then replaced by `✅ … · @user` (`chat.update`). Presses arrive as Socket Mode
+`interactive` envelopes (interactivity on in `slack-app-manifest.yaml`); they are acked at once and handled
+on their own thread. Only `SLACK_ALLOWED_USERS` may press (unset = nobody). Every string from Demo Finance API
+is escaped (offer titles come from third-party pages). The posted day is kept in the store
+(`config.benefits_last_posted`), so a restart does not post twice; a failed post is retried every 10 minutes
+until midnight. Off unless the channel and the token are set (logged at startup).
+
 ## Mac executor (phase 2, D9)
 
 A worker can ask for a job on the user's MacBook by adding `"mac": [{"capability", "params"}]` to its
@@ -115,6 +130,7 @@ merge on GitHub; speculative execution needs Forgejo support in the hub before i
 | Hub, workers, watchdog and executor | Configure separate credentials appropriate to each role. | Provision credentials for the target deployment. |
 | `forgejo` | `FORGEJO_TOKEN` (bot `agents-bot` on git.dev.example.com: write collaborator on the 4 repos; scopes write:repository, read:issue, read:user) | `setup_agents_forgejo.py` |
 | `ghcr-pull` | image pull | `save_ghcr_pull.py --namespace agents` |
+| `financial-brain-service` | `FB_SERVICE_TOKEN` (hub only; same value as the configured finance service token) | configure the token issued by the finance service |
 
 ## Context index (ctxdb, develop.md 30)
 
