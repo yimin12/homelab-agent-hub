@@ -39,7 +39,7 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 
 ## Card benefit reminders (Slack)
 
-`agents/benefits.py`: every day at 20:00 America/New_York the hub posts one message to
+`agents/benefits.py`: every Friday at 22:00 America/New_York the hub posts one message to
 `SLACK_BENEFITS_CHANNEL` with the card credits not used yet this period, offers already added to a card and
 not used, and new offers that could be added (the first 10, the rest counted). Data and writes live in
 Demo Finance API: the hub calls only its service port

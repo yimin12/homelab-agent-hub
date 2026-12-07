@@ -1,4 +1,4 @@
-"""Card benefit reminders in Slack: every evening at 20:00 New York time the hub posts one message listing
+"""Card benefit reminders in Slack: every Friday at 22:00 New York time the hub posts one message listing
 the card credits not used yet this period, the merchant offers already added to a card and not used, and
 new offers that could be added. Each line has a button: 「已使用」 records the credit's remaining amount (or
 marks the offer used), 「已加到卡上」 marks a new offer added. The configured finance service owns the data and handles writes; the hub only reaches its service port (8081, bearer token), never
@@ -19,7 +19,8 @@ import urllib.error
 import urllib.request
 
 ACTION = "fb_benefit"
-POST_HOUR = 20  # local hour, America/New_York
+POST_WEEKDAY = 4  # Friday (Monday = 0), America/New_York
+POST_HOUR = 22  # local hour, America/New_York
 MAX_NEW = 10  # new offers shown; the rest are counted
 MAX_BLOCKS = 48  # Slack allows 50 per message
 RETRY_SECONDS = 600
@@ -73,8 +74,8 @@ def new_york(now=None):
 
 
 def due_today(local, last_posted):
-    """Post once per local day, from POST_HOUR on (a hub that restarts later that evening still posts)."""
-    return local.hour >= POST_HOUR and last_posted != local.date().isoformat()
+    """Post once on POST_WEEKDAY, from POST_HOUR on (a hub that restarts later that evening still posts)."""
+    return local.weekday() == POST_WEEKDAY and local.hour >= POST_HOUR and last_posted != local.date().isoformat()
 
 
 # --- Demo Finance API -------------------------------------------------------------------------------
@@ -253,7 +254,7 @@ class Reminders:
             return None
         url = os.environ.get("FB_SERVICE_URL", "http://finance.example.invalid:8081")
         from .slack import api
-        log(f"benefit reminders on: daily {POST_HOUR}:00 America/New_York")
+        log(f"benefit reminders on: Fridays {POST_HOUR}:00 America/New_York")
         return cls(store, api, slack.bot_token, channel, Client(url, token), allowed, log)
 
     def tick(self, now=None):

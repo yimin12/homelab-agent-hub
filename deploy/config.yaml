@@ -17,6 +17,6 @@ data:
   SPECULATIVE_REPOS: "homelab-dashboard,homelab-agents,homelab-k3s,star-monitor"
   # Where draft PRs are announced (the #agents channel id).
   SLACK_NOTIFY_CHANNEL: "C0EXAMPLE1A"
-  # Card benefit reminders (agents/benefits.py): the channel id for the 20:00 New York post, e.g. #benefits.
+  # Card benefit reminders (agents/benefits.py): the channel id for the Friday 22:00 New York post, e.g. #benefits.
   # Empty = off. Also needs Secret agents/financial-brain-service (FB_SERVICE_TOKEN) and the bot in the channel.
   SLACK_BENEFITS_CHANNEL: ""
