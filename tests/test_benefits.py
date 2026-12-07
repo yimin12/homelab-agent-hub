@@ -94,12 +94,14 @@ class Schedule(unittest.TestCase):
             self.assertIn(round((got - utc).total_seconds() / 3600), (-4, -5))
         self.assertEqual(benefits.new_york(datetime.datetime(2026, 12, 8, 1, 0, tzinfo=datetime.timezone.utc).timestamp()).hour, 20)
 
-    def test_due_once_a_day_from_20h(self):
-        d = datetime.datetime(2026, 12, 7, 19, 59)
+    def test_due_fridays_from_22h_once(self):
+        d = datetime.datetime(2026, 12, 11, 21, 59)  # a Friday
         self.assertFalse(benefits.due_today(d, None))
-        self.assertTrue(benefits.due_today(d.replace(hour=20), None))
-        self.assertTrue(benefits.due_today(d.replace(hour=23), "2026-12-06"))
-        self.assertFalse(benefits.due_today(d.replace(hour=21), "2026-12-07"))
+        self.assertTrue(benefits.due_today(d.replace(hour=22), None))
+        self.assertTrue(benefits.due_today(d.replace(hour=23), "2026-12-04"))
+        self.assertFalse(benefits.due_today(d.replace(hour=23), "2026-12-11"))
+        for day in (7, 8, 9, 10, 12, 13):  # every other weekday, even late
+            self.assertFalse(benefits.due_today(d.replace(day=day, hour=23), None))
 
 
 class FakeSlack:
@@ -143,21 +145,21 @@ class Reminders(unittest.TestCase):
 
     def test_posts_once_per_day_and_survives_a_restart(self):
         r, sl = self.make()
-        at8pm = datetime.datetime(2026, 12, 8, 1, 5, tzinfo=datetime.timezone.utc).timestamp()  # 20:05 New York
-        self.assertTrue(r.tick(at8pm))
-        self.assertFalse(r.tick(at8pm + 60))
+        at10pm = datetime.datetime(2026, 12, 12, 3, 5, tzinfo=datetime.timezone.utc).timestamp()  # Fri 22:05 New York
+        self.assertTrue(r.tick(at10pm))
+        self.assertFalse(r.tick(at10pm + 60))
         self.assertEqual([c[0] for c in sl.calls], ["chat.postMessage"])
         r2 = benefits.Reminders(r.store, sl, "xoxb", "C9", FakeFB(), {"U1"}, log=lambda *a: None)
-        self.assertFalse(r2.tick(at8pm + 120))  # same store: already posted today
-        self.assertEqual(r.store.cfg("benefits_last_posted"), "2026-12-07")
+        self.assertFalse(r2.tick(at10pm + 120))  # same store: already posted this Friday
+        self.assertEqual(r.store.cfg("benefits_last_posted"), "2026-12-11")
 
     def test_fb_down_retries_later(self):
         r, sl = self.make(FakeFB(fail=True))
-        at8pm = datetime.datetime(2026, 12, 8, 1, 5, tzinfo=datetime.timezone.utc).timestamp()
-        self.assertFalse(r.tick(at8pm))
-        self.assertFalse(r.tick(at8pm + 60))  # backing off
+        at10pm = datetime.datetime(2026, 12, 12, 3, 5, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertFalse(r.tick(at10pm))
+        self.assertFalse(r.tick(at10pm + 60))  # backing off
         r.client = FakeFB()
-        self.assertTrue(r.tick(at8pm + benefits.RETRY_SECONDS + 1))
+        self.assertTrue(r.tick(at10pm + benefits.RETRY_SECONDS + 1))
         self.assertEqual(len(sl.calls), 1)
 
     def test_press_records_and_replaces_the_button(self):
