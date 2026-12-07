@@ -5,8 +5,10 @@ RUN npm install -g --silent @anthropic-ai/claude-code@2.1.319 && \
 
 FROM python:3.13-alpine
 # Tools workers commonly need; pip and setuptools are removed (unused, and their vendored packages
-# fail the Trivy gate).
-RUN apk add --no-cache bash git ripgrep curl ca-certificates tzdata && \
+# fail the Trivy gate). `apk upgrade` pulls Alpine security fixes the base image lags behind on (busybox,
+# openssl in 2026-12); SECURITY_REFRESH (CI passes the date) makes the builder's cache redo it daily.
+ARG SECURITY_REFRESH=
+RUN apk upgrade --no-cache && apk add --no-cache bash git ripgrep curl ca-certificates tzdata && \
     (python3 -m pip uninstall -y -q pip setuptools wheel 2>/dev/null || true) && \
     rm -rf /usr/local/lib/python3.*/ensurepip /usr/local/lib/python3.*/site-packages/pip* \
            /usr/local/lib/python3.*/site-packages/setuptools* /usr/local/bin/pip* && \
