@@ -8,4 +8,4 @@ resources: [postgres.yaml, api.yaml]
 images:
   - name: homelab-agents-context
     newName: git.dev.example.com/yimin12/homelab-agents-context
-    newTag: sha-a4e95b85eccbecfa90372dbfbc7f139d31ce33d2
+    newTag: sha-7065f95603adfc2edb73a5aad29212d24752aa5a
