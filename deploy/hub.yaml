@@ -30,6 +30,10 @@ spec:
             - {name: SPECULATIVE_MODE, valueFrom: {configMapKeyRef: {name: agents-config, key: SPECULATIVE_MODE, optional: true}}}
             - {name: SPECULATIVE_REPOS, valueFrom: {configMapKeyRef: {name: agents-config, key: SPECULATIVE_REPOS, optional: true}}}
             - {name: SLACK_NOTIFY_CHANNEL, valueFrom: {configMapKeyRef: {name: agents-config, key: SLACK_NOTIFY_CHANNEL, optional: true}}}
+            # Card benefit reminders (agents/benefits.py): off unless both the channel and the token are set.
+            - {name: SLACK_BENEFITS_CHANNEL, valueFrom: {configMapKeyRef: {name: agents-config, key: SLACK_BENEFITS_CHANNEL, optional: true}}}
+            - {name: FB_SERVICE_URL, value: "http://api.quant.svc:8081"}
+            - {name: FB_SERVICE_TOKEN, valueFrom: {secretKeyRef: {name: financial-brain-service, key: FB_SERVICE_TOKEN, optional: true}}}
           envFrom:
             - secretRef: {name: claude}
             - secretRef: {name: internal}
