@@ -47,7 +47,7 @@ jobs:
           mkdir -p "$DOCKER_CONFIG"
           printf '{"auths":{"git.dev.example.com":{"auth":"%s"}}}' "$(printf 'yimin12:%s' "$TOKEN" | base64 -w0)" > "$DOCKER_CONFIG/config.json"
           buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=. \
-            --opt platform=linux/amd64 \
+            --opt platform=linux/amd64 --opt build-arg:SECURITY_REFRESH="$(date -u +%Y-%m-%d)" \
             --opt attest:sbom= --opt attest:provenance=mode=max \
             --opt label:org.opencontainers.image.source=https://git.dev.example.com/yimin12/homelab-agents \
             --opt label:org.opencontainers.image.revision=$SHA \
@@ -57,7 +57,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "pushed $IMAGE@$digest"
           buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=ctxdb \
-            --opt platform=linux/amd64 \
+            --opt platform=linux/amd64 --opt build-arg:SECURITY_REFRESH="$(date -u +%Y-%m-%d)" \
             --opt attest:sbom= --opt attest:provenance=mode=max \
             --opt label:org.opencontainers.image.source=https://git.dev.example.com/yimin12/homelab-agents \
             --opt label:org.opencontainers.image.revision=$SHA \
