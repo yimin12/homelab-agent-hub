@@ -63,7 +63,12 @@ Demo Finance API decides), posts one message each with 「忽略」 / 「不可�
 A press calls `POST .../status` and replaces the buttons with `✅ … · @user`. Fridays at 22:00
 America/New_York it also posts the weekly review (`GET /service/v1/spend-review`): spending by card and
 category, purchases another card would have earned more on, which card to use per category, open fees
-and subscriptions (`config.spend_review_last_posted`). Bank merchant names are escaped like offer titles.
+and subscriptions (`config.spend_review_last_posted`), and **cheaper alternatives**: Claude (sonnet, no
+tools, the subscription token) gets this week's merchants with category, counts and amounts (no card or
+account details) and suggests what could be replaced by something cheaper, with an estimated monthly saving.
+Its answer is kept only for merchants from the list and plausible numbers; if Claude fails, the review still
+goes out with a note. The review runs on its own thread so the hub loop never waits on Claude. Bank merchant
+names and Claude's text are escaped like offer titles.
 
 ## Mac executor (phase 2, D9)
 
