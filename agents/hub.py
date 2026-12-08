@@ -33,7 +33,8 @@ HTTP (internal only, port 8080):
   Requests that came through the gateway (it sets X-Agents-Via: gateway) reach nothing else.
 
 Background loop (every second): Router round -> start/reap workers -> executor leases -> Forgejo issues
-(D6, every few minutes) -> post outbox to Slack -> the evening card-benefit reminder (agents/benefits.py).
+(D6, every few minutes) -> post outbox to Slack -> the weekly card-benefit reminder (agents/benefits.py)
+-> spend alerts and the weekly spend review (agents/spend.py).
 """
 import http.server
 import json
@@ -46,7 +47,7 @@ import time
 import traceback
 import urllib.parse
 
-from . import benefits, capabilities, channels, execq, github, launcher as launchers, router
+from . import benefits, capabilities, channels, execq, github, launcher as launchers, router, spend
 from .llm import FatalLLMError
 from .safety import same, task_token
 from .store import FINAL, STATES, Store
@@ -81,6 +82,7 @@ class Hub:
         self.gh = github.Client(FORGEJO_TOKEN) if FORGEJO_TOKEN else None
         self.gh_next = 0
         self.benefits = None  # benefits.Reminders when configured (build())
+        self.spend = None  # spend.SpendAlerts when configured (build())
         # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
         n = router.release(store)
         if n:
@@ -108,7 +110,7 @@ class Hub:
                     traceback.print_exc()
         for step in (lambda: launchers.reconcile(self.store, self.launcher), lambda: execq.reap(self.store),
                      self.poll_github, self.post_slack if self.slack else None,
-                     self.benefits.tick if self.benefits else None):
+                     self.benefits.tick if self.benefits else None, self.spend.tick if self.spend else None):
             if step is None:
                 continue
             try:
@@ -563,8 +565,11 @@ def build(store_path=None, launcher=None, llm=None):
         slack = SocketMode(app, bot, HUB.slack_event, log=log)
         HUB.slack = slack
     HUB.benefits = benefits.Reminders.from_env(store, slack, allowed, log=log)
-    if HUB.benefits:
-        slack.on_interactive = HUB.benefits.interactive
+    HUB.spend = spend.SpendAlerts.from_env(store, slack, allowed, log=log)
+    handlers = [h.interactive for h in (HUB.benefits, HUB.spend) if h]
+    if handlers:
+        # Each handler returns None for a button that is not its own.
+        slack.on_interactive = lambda payload: next((r for h in handlers if (r := h(payload)) is not None), None)
     return HUB
 
 

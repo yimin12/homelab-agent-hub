@@ -52,6 +52,19 @@ is escaped (offer titles come from third-party pages). The posted day is kept in
 (`config.benefits_last_posted`), so a restart does not post twice; a failed post is retried every 10 minutes
 until midnight. Off unless the channel and the token are set (logged at startup).
 
+## Spend alerts and the weekly spend review (Slack)
+
+`agents/spend.py`, same channel, token and allowed users as the benefit reminders (`SLACK_SPEND_CHANNEL`
+overrides the channel). Every 15 minutes the hub asks Demo Finance API for new card alerts worth a message
+(`GET /service/v1/spend-alerts/pending`: duplicates, fees and interest, trial conversions, new
+subscriptions, price rises, unusual amounts of $250+ at 5x the usual, about purchases in the last 14 days;
+Demo Finance API decides), posts one message each with 「忽略」 / 「不可疑」, then reports them posted
+(`POST .../notified`) so each goes out once. At most 20 per poll; a failed post marks only what went out.
+A press calls `POST .../status` and replaces the buttons with `✅ … · @user`. Fridays at 22:00
+America/New_York it also posts the weekly review (`GET /service/v1/spend-review`): spending by card and
+category, purchases another card would have earned more on, which card to use per category, open fees
+and subscriptions (`config.spend_review_last_posted`). Bank merchant names are escaped like offer titles.
+
 ## Mac executor (phase 2, D9)
 
 A worker can ask for a job on the user's MacBook by adding `"mac": [{"capability", "params"}]` to its
