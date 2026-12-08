@@ -70,6 +70,21 @@ Its answer is kept only for merchants from the list and plausible numbers; if Cl
 goes out with a note. The review runs on its own thread so the hub loop never waits on Claude. Bank merchant
 names and Claude's text are escaped like offer titles.
 
+## Monthly spending advice
+
+`agents/advisor.py`. Once a month, from 09:00 America/New_York on the 1st (or on any later day of a month
+that has no report yet, e.g. after the hub was down), the hub fetches `GET /service/v1/spend-advice/dataset`: up to 36 months of
+card spending summed per month, category and merchant, with subscriptions and fees marked (totals only: no
+single transactions, card numbers, ids or places). Claude (`SPEND_ADVICE_MODEL`,
+default opus, no tools, the subscription token) writes a report in Chinese: every realistic cut with its
+monthly saving, a target budget per category, observations and questions. The hub repairs small slips (savings
+above the current cost, unknown categories), then `POST /service/v1/spend-advice/report`; Demo Finance API
+validates it strictly, and a rejection is sent back to Claude once with the failing fields. The dashboard's 消费建议
+page shows the newest report; a short summary goes to the spend channel when Slack is set up. Runs in its own
+thread; a failure tries again an hour later, at most 3 runs a month (`config.spend_advice_runs`;
+`config.spend_advice_last_month` marks the month as done). Needs
+only `FB_SERVICE_TOKEN`.
+
 ## Mac executor (phase 2, D9)
 
 A worker can ask for a job on the user's MacBook by adding `"mac": [{"capability", "params"}]` to its
