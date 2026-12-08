@@ -5,8 +5,10 @@ per merchant, with subscriptions and fees marked. Only totals: no single transac
 places. The hub fetches it, has Claude write a report in the shape SpendAdviceReport, and posts the report
 back, where the dashboard's 消费建议 page shows it. A short summary goes to Slack.
 
-When: the first day of each month from RUN_HOUR New York time, and at once when Demo Finance API has no
-report yet. The model call runs in its own thread, so the hub's loop does not wait for it.
+When: once a month, from RUN_HOUR New York time on the 1st, or at once on a later day when this month has
+no report yet (the hub was down, or a run failed). At most MAX_RUNS runs a month, an hour apart, so a
+model that keeps failing costs a few calls, not one an hour. The model call runs in its own thread, so
+the hub's loop does not wait for it.
 Off unless FB_SERVICE_TOKEN is set; Slack is optional (SLACK_SPEND_CHANNEL, else SLACK_BENEFITS_CHANNEL).
 Merchant names come from banks: the prompt marks the dataset as data, the model gets no tools, and the
 Slack message escapes everything."""
@@ -20,6 +22,7 @@ from .benefits import Client, FBError, esc, money, new_york
 
 RUN_HOUR = 9
 RETRY_SECONDS = 3600
+MAX_RUNS = 3  # per month
 MODEL = os.environ.get("SPEND_ADVICE_MODEL", "opus")
 TIMEOUT = 900
 PAGE = "https://home.dev.example.com/spend"
@@ -73,7 +76,7 @@ class AdviceClient(Client):
                              {"report": report, "model": model, "period_from": period_from, "period_to": period_to})
         if code == 200 and d.get("ok"):
             return True, d
-        return False, f"HTTP {code}: {str(d.get('title') or d)[:200]}"
+        return False, f"HTTP {code}: {str(d.get('detail') or d.get('title') or d)[:600]}"
 
 
 def prompt_for(dataset):
@@ -81,28 +84,53 @@ def prompt_for(dataset):
             + json.dumps(dataset, ensure_ascii=False, separators=(",", ":")) + "\n</dataset>")
 
 
-def _int(x):
-    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+def _cents(x):
+    """A whole number of cents in Demo Finance API's range, or None."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x:
+        return None
+    return int(round(x)) if 0 <= x <= 100_000_000 else None
+
+
+def _text(x, limit, default=""):
+    return x.strip()[:limit] if isinstance(x, str) and x.strip() else default
 
 
 def clean(report):
-    """Light repair before Demo Finance API validates: clamp savings, drop malformed items, sort. None if unusable."""
-    if not isinstance(report, dict) or not isinstance(report.get("summary"), str):
+    """Repair what Demo Finance API's schema would reject (SpendAdviceReport) instead of losing the whole
+    report to one field: clamp and round amounts, cut text to its limit, drop items missing what they
+    need, sort cuts by saving. None when even the summary or the headline amounts are missing."""
+    if not isinstance(report, dict):
+        return None
+    summary = _text(report.get("summary"), 800)
+    current, target = _cents(report.get("current_monthly_cents")), _cents(report.get("target_monthly_cents"))
+    if not summary or current is None or target is None:
         return None
     cuts = []
     for c in report.get("cuts") or []:
-        if not (isinstance(c, dict) and _int(c.get("current_monthly_cents")) and _int(c.get("monthly_savings_cents"))
-                and c.get("category") in CATEGORIES and c.get("action") in ACTIONS):
+        if not isinstance(c, dict) or c.get("category") not in CATEGORIES or c.get("action") not in ACTIONS:
             continue
-        c = dict(c, monthly_savings_cents=min(c["monthly_savings_cents"], c["current_monthly_cents"]))
-        cuts.append(c)
+        now, save = _cents(c.get("current_monthly_cents")), _cents(c.get("monthly_savings_cents"))
+        title, reason, how = _text(c.get("title"), 120), _text(c.get("reason"), 400), _text(c.get("how"), 400)
+        if now is None or save is None or not (title and reason and how):
+            continue
+        cuts.append({"title": title, "merchant": _text(c.get("merchant"), 80) or None, "category": c["category"],
+                     "action": c["action"], "current_monthly_cents": now, "monthly_savings_cents": min(save, now),
+                     "confidence": c.get("confidence") if c.get("confidence") in ("high", "medium", "low") else "low",
+                     "reason": reason, "how": how})
     cuts.sort(key=lambda c: -c["monthly_savings_cents"])
-    budgets = [b for b in report.get("budgets") or []
-               if isinstance(b, dict) and b.get("category") in CATEGORIES
-               and _int(b.get("current_monthly_cents")) and _int(b.get("target_monthly_cents"))]
-    return dict(report, cuts=cuts[:40], budgets=budgets[:20],
-                observations=[s for s in report.get("observations") or [] if isinstance(s, str) and s.strip()][:10],
-                questions=[s for s in report.get("questions") or [] if isinstance(s, str) and s.strip()][:10])
+    budgets, seen = [], set()
+    for b in report.get("budgets") or []:
+        if not isinstance(b, dict) or b.get("category") not in CATEGORIES or b["category"] in seen:
+            continue
+        now, goal = _cents(b.get("current_monthly_cents")), _cents(b.get("target_monthly_cents"))
+        if now is None or goal is None:
+            continue
+        seen.add(b["category"])
+        budgets.append({"category": b["category"], "current_monthly_cents": now, "target_monthly_cents": goal,
+                        "note": _text(b.get("note"), 300)})
+    lines = lambda key: [t for t in (_text(x, 300) for x in report.get(key) or []) if t][:10]  # noqa: E731
+    return {"summary": summary, "current_monthly_cents": current, "target_monthly_cents": target,
+            "cuts": cuts[:40], "budgets": budgets[:20], "observations": lines("observations"), "questions": lines("questions")}
 
 
 def slack_blocks(report, dataset):
@@ -121,12 +149,24 @@ def slack_blocks(report, dataset):
     ]
 
 
-def due(local, last_month, has_report):
-    """The first day of the month from RUN_HOUR, once a month; at once when there is no report at all."""
+def latest_month(latest_at):
+    """The New York month of Demo Finance API's newest report (for example, "2032-03"), or None."""
+    if not isinstance(latest_at, str):
+        return None
+    try:
+        import datetime
+        ts = datetime.datetime.fromisoformat(latest_at.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    return new_york(ts).strftime("%Y-%m")
+
+
+def due(local, last_month, report_month):
+    """This month has no report yet, and it is past RUN_HOUR on the 1st (or any later day)."""
     month = local.strftime("%Y-%m")
-    if last_month == month:
+    if month in (last_month, report_month):
         return False
-    return not has_report or (local.day == 1 and local.hour >= RUN_HOUR)
+    return local.day > 1 or local.hour >= RUN_HOUR
 
 
 class SpendAdvisor:
@@ -158,8 +198,13 @@ class SpendAdvisor:
         if now < self.next_try or (self.running and self.running.is_alive()):
             return False
         local = new_york(now)
+        month = local.strftime("%Y-%m")
         last = self.store.cfg("spend_advice_last_month")
-        if last == local.strftime("%Y-%m"):
+        if last == month:
+            return False
+        runs_month, _, runs = (self.store.cfg("spend_advice_runs") or "").partition(":")
+        runs = int(runs) if runs_month == month and runs.isdigit() else 0
+        if runs >= MAX_RUNS:
             return False
         try:
             data = self.client.dataset()
@@ -167,12 +212,15 @@ class SpendAdvisor:
             self.next_try = now + RETRY_SECONDS
             self.log("spending advice: dataset failed:", str(err)[:160])
             return False
-        if not due(local, last, data.get("latest_at") is not None):
+        if not due(local, last, latest_month(data.get("latest_at"))):
             # Not today: look again in an hour rather than asking Demo Finance API every tick.
             self.next_try = now + RETRY_SECONDS
             return False
         self.next_try = now + RETRY_SECONDS  # a failed run tries again in an hour
-        self.running = threading.Thread(target=self._run, args=(data["dataset"], local.strftime("%Y-%m")),
+        self.store.set_cfg("spend_advice_runs", f"{month}:{runs + 1}")
+        if runs + 1 == MAX_RUNS:
+            self.log(f"spending advice: last try this month ({MAX_RUNS} runs)")
+        self.running = threading.Thread(target=self._run, args=(data["dataset"], month),
                                         daemon=True, name="spend-advice")
         self.running.start()
         return True
@@ -205,8 +253,9 @@ class SpendAdvisor:
                          f"{r['tokens']} tokens")
                 self._slack(report, dataset)
                 return report
-            feedback = (f"\n\nDemo Finance API rejected your previous answer ({detail}). Keep exactly the keys, "
-                        "types and length limits given, and answer with the JSON object only.")
+            feedback = (f"\n\nDemo Finance API rejected your previous answer. What failed: {detail}\n"
+                        "Fix exactly that, keep the keys, types and length limits given, and answer with the JSON "
+                        "object only.")
             self.log(f"spending advice: attempt {attempt} rejected: {detail}")
         raise RuntimeError("no valid report after two attempts")
 
