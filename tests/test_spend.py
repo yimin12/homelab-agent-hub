@@ -88,7 +88,7 @@ class Messages(unittest.TestCase):
         self.assertLess(len(blocks), 50)
         body = all_text(blocks) + blocks[0]["text"]["text"]
         for want in ("3/6–3/12", "本周消费 $936.00", "多 17%", "餐饮* 用 *Demo Nebula Card*（3.6%）", "75% 刷在 Demo Orbit Card",
-                     "每月约少拿 $18.60", "滞纳金 2 次共 $36.60", "Demo Cloud Kites $13.40 · 可能没在用", "还有 17 条提醒没处理"):
+                     "每月约少拿 $18.60", "滞纳金 2 次共 $36.60", "Demo Cloud Kites $13.40 · 可能没在用", "还有 17 条提醒没处理", "轮换类别、返现上限和激活条件以账户条款为准"):
             self.assertIn(want, body)
         self.assertNotIn("<!channel>", body)
 
