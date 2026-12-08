@@ -31,7 +31,11 @@ REVIEW = {  # Synthetic example dates and amounts.
     "from": "2032-03-06", "to": "2032-03-12",
     "spend": {"total_cents": 93600, "prior_weekly_avg_cents": 80000,
               "by_card": [{"card_name": "Demo Orbit Card", "cents": 62400}, {"card_name": "Demo Comet Card", "cents": 31200}],
-              "by_category": [{"category": "dining", "cents": 60000}, {"category": "other", "cents": 33600}]},
+              "by_category": [{"category": "dining", "cents": 60000}, {"category": "other", "cents": 33600}],
+              "merchants": [{"merchant": "Demo Lunar Cafe", "category": "dining", "plaid_category": "FOOD_AND_DRINK_COFFEE",
+                             "count": 5, "total_cents": 2850, "last_4_weeks_count": 16, "last_4_weeks_cents": 9120},
+                            {"merchant": "Demo Comet Rides", "category": "transit", "plaid_category": "TRANSPORTATION_TAXIS_AND_RIDE_SHARES",
+                             "count": 3, "total_cents": 6320, "last_4_weeks_count": 9, "last_4_weeks_cents": 18960}]},
     "wrong_card": {"week_missed_cents": 378, "lookback_days": 90,
                    "items": [{"date": "2032-03-09", "merchant": "Demo Moon Noodles <!channel>", "category": "dining", "spend_cents": 27000,
                               "used_card": "Demo Comet Card", "best_card": "Demo Nebula Card", "missed_cents": 378}],
@@ -101,6 +105,39 @@ class Messages(unittest.TestCase):
         self.assertIn("都刷在了回报最高的卡上", body)
 
 
+CLAUDE = json.dumps({"items": [
+    {"merchant": "demo lunar cafe", "now": "一周 5 次示例月球咖啡", "instead": "在家用咖啡机，周末再去", "monthly_saving_usd": 42,
+     "tradeoff": "要早起 5 分钟"},
+    {"merchant": "Demo Comet Rides", "now": "<!channel> 打车 3 次", "instead": "坐示例环线公交", "monthly_saving_usd": 78, "tradeoff": ""},
+    {"merchant": "Made Up Store", "now": "x", "instead": "y", "monthly_saving_usd": 999},
+    {"merchant": "Demo Comet Rides", "now": "x", "instead": "y", "monthly_saving_usd": "a lot"},
+]})
+
+
+class Savings(unittest.TestCase):
+    def test_prompt_has_merchants_and_amounts_but_no_cards(self):
+        p = spend.savings_prompt(REVIEW)
+        self.assertIn('"merchant": "Demo Lunar Cafe"', p)
+        self.assertIn('"times_last_4_weeks": 16', p)
+        self.assertNotIn("Demo Orbit Card", p)  # card names stay out
+        self.assertNotIn("Demo Comet Card", p)
+
+    def test_only_merchants_from_the_list_with_a_sane_number(self):
+        items = spend.parse_savings("好的：\n" + CLAUDE, REVIEW)
+        self.assertEqual([(i["merchant"], i["monthly_saving_cents"]) for i in items], [("Demo Comet Rides", 7800), ("Demo Lunar Cafe", 4200)])
+        self.assertIsNone(spend.parse_savings("sorry", REVIEW))
+        self.assertEqual(spend.parse_savings('{"items": []}', REVIEW), [])
+
+    def test_block_is_escaped_and_totalled(self):
+        body = all_text(spend.review_blocks(REVIEW, spend.parse_savings(CLAUDE, REVIEW)))
+        self.assertIn("每月约省 $120.00", body)
+        self.assertIn("*Demo Lunar Cafe*：一周 5 次示例月球咖啡 → 在家用咖啡机，周末再去，每月约省 $42.00", body)
+        self.assertNotIn("<!channel>", body)
+        self.assertIn("这次没生成出来", all_text(spend.review_blocks(REVIEW, None)))
+        self.assertIn("没发现明显", all_text(spend.review_blocks(REVIEW, [])))
+        self.assertNotIn("可以更省", all_text(spend.review_blocks(REVIEW)))
+
+
 class FakeSlack:
     def __init__(self, fail_after=None):
         self.calls, self.fail_after = [], fail_after
@@ -150,9 +187,11 @@ WED_NOON = datetime.datetime(2032, 3, 10, 17, 0, tzinfo=datetime.timezone.utc).t
 
 
 class Job(unittest.TestCase):
-    def make(self, fb=None, sl=None, allowed=frozenset({"U1"})):
+    def make(self, fb=None, sl=None, allowed=frozenset({"U1"}), advise=lambda r: []):
         sl = sl or FakeSlack()
-        return spend.SpendAlerts(store(), sl, "xoxb", "C9", fb or FakeFB(), allowed, log=lambda *a: None), sl
+        j = spend.SpendAlerts(store(), sl, "xoxb", "C9", fb or FakeFB(), allowed, log=lambda *a: None, advise=advise)
+        j.spawn = lambda job: job()
+        return j, sl
 
     def test_posts_each_new_alert_once(self):
         fb = FakeFB()
@@ -184,13 +223,33 @@ class Job(unittest.TestCase):
         j.tick(WED_NOON + spend.RETRY_SECONDS)
         self.assertEqual(len(sl.calls), 2)
 
+    def test_review_goes_out_when_claude_fails(self):
+        def boom(review):
+            raise RuntimeError("login expired")
+        j, sl = self.make(FakeFB(alerts=[]), advise=boom)
+        j.tick(FRI_10PM)
+        self.assertIn("这次没生成出来", all_text(sl.calls[0][1]["blocks"]))
+        self.assertEqual(j.store.cfg("spend_review_last_posted"), "2032-03-12")
+
+    def test_review_runs_once_while_claude_is_thinking(self):
+        jobs = []
+        j, sl = self.make(FakeFB(alerts=[]))
+        j.spawn = jobs.append
+        j.tick(FRI_10PM)
+        j.tick(FRI_10PM + 1)
+        self.assertEqual(len(jobs), 1)
+        jobs[0]()
+        j.tick(FRI_10PM + 2)
+        self.assertEqual(len(jobs), 1)
+
     def test_weekly_review_on_friday_evening_once(self):
         fb = FakeFB(alerts=[])
-        j, sl = self.make(fb)
+        j, sl = self.make(fb, advise=lambda r: spend.parse_savings(CLAUDE, r))
         j.tick(FRI_10PM)
         j.tick(FRI_10PM + spend.POLL_SECONDS)
         self.assertEqual(fb.reviews, 1)
         self.assertEqual(sl.calls[0][1]["text"], "本周消费复盘")
+        self.assertIn("可以更省的", all_text(sl.calls[0][1]["blocks"]))
         self.assertEqual(j.store.cfg("spend_review_last_posted"), "2032-03-12")
 
     def test_press_closes_the_alert_and_removes_the_buttons(self):
