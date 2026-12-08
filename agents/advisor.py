@@ -22,7 +22,7 @@ RUN_HOUR = 9
 RETRY_SECONDS = 3600
 MODEL = os.environ.get("SPEND_ADVICE_MODEL", "opus")
 TIMEOUT = 900
-PAGE = "https://home.dev.example.com/#/spend-advice"
+PAGE = "https://home.dev.example.com/spend"
 ACTIONS = {"cancel": "取消", "reduce": "减少", "replace": "替换", "avoid_fee": "避免费用", "negotiate": "谈价",
            "switch_card": "换卡"}
 CATEGORIES = ["dining", "groceries", "shopping", "travel", "transport", "housing_utilities", "services", "health",
