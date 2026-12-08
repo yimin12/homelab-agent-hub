@@ -188,7 +188,8 @@ def review_blocks(r):
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2900]}})
 
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
-        f"还有 {r.get('open_alerts') or 0} 条提醒没处理 · <{WEB}|打开消费提醒> · 按配置排除指定账户"}]})
+        f"还有 {r.get('open_alerts') or 0} 条提醒没处理 · <{WEB}|打开消费提醒> · 按配置排除指定账户 · "
+        "轮换类别、返现上限和激活条件以账户条款为准；回报按积分估值估算"}]})
     return blocks
 
 
