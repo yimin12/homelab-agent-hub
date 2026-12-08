@@ -69,6 +69,9 @@ class Messages(unittest.TestCase):
         self.assertIn("Demo Rewards Card ••0000 · 2/25", body)
         values = [e.get("value") for b in blocks if b["type"] == "actions" for e in b["elements"]]
         self.assertEqual(values, [f"dismissed:{A1}", f"not_suspicious:{A1}", None])
+        for b in blocks:  # Slack refuses a block whose elements share an action_id (invalid_blocks)
+            ids = [e.get("action_id") for e in b.get("elements") or [] if e.get("action_id")]
+            self.assertEqual(len(ids), len(set(ids)))
 
     def test_unusual_amount_says_how_far_above_usual(self):
         _, blocks = spend.alert_blocks(alert(rule="unusual_amount", amount_cents=17160, details={"usual_cents": 2200}))
@@ -139,7 +142,7 @@ def store():
 def press(value=f"dismissed:{A1}", user="U1"):
     _, blocks = spend.alert_blocks(alert())
     return {"type": "block_actions", "user": {"id": user}, "channel": {"id": "C9"}, "message": {"ts": "5.5", "blocks": blocks},
-            "actions": [{"action_id": spend.ACTION, "block_id": "fbs_act", "value": value}]}
+            "actions": [{"action_id": f"{spend.ACTION}_{value.partition(':')[0]}", "block_id": "fbs_act", "value": value}]}
 
 
 FRI_10PM = datetime.datetime(2032, 3, 13, 3, 5, tzinfo=datetime.timezone.utc).timestamp()  # Fri 22:05 New York
@@ -222,6 +225,9 @@ class Job(unittest.TestCase):
             self.assertIsNone(j.interactive(press(value)))
         p = press()
         p["actions"][0]["action_id"] = benefits.ACTION
+        self.assertIsNone(j.interactive(p))
+        p = press()  # the value says dismiss, the button was 不可疑: refuse the mismatch
+        p["actions"][0]["action_id"] = spend.ACTION + "_not_suspicious"
         self.assertIsNone(j.interactive(p))
         p = press()
         p["actions"][0]["action_id"] = spend.ACTION + "_open"
