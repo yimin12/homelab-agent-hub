@@ -111,11 +111,14 @@ def alert_blocks(a):
     blocks = [{"type": "section", "block_id": "fbs_head", "text": {"type": "mrkdwn", "text": f"{head}\n{where}"[:2900]}}]
     if advice:
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": advice}]})
-    blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": esc(a.get("explanation") or "")[:1500] or " "}]})
+    explanation = esc(a.get("explanation") or "").strip()[:1500]
+    if explanation:
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": explanation}]})
     blocks.append({"type": "actions", "block_id": "fbs_act", "elements": [
-        {"type": "button", "action_id": ACTION, "text": {"type": "plain_text", "text": "忽略"},
+        # Slack refuses two elements with the same action_id in one block.
+        {"type": "button", "action_id": f"{ACTION}_dismissed", "text": {"type": "plain_text", "text": "忽略"},
          "value": f"dismissed:{a['id']}"},
-        {"type": "button", "action_id": ACTION, "text": {"type": "plain_text", "text": "不可疑"},
+        {"type": "button", "action_id": f"{ACTION}_not_suspicious", "text": {"type": "plain_text", "text": "不可疑"},
          "value": f"not_suspicious:{a['id']}", "style": "primary"},
         {"type": "button", "action_id": ACTION + "_open", "text": {"type": "plain_text", "text": "打开网页"}, "url": WEB},
     ]})
@@ -199,10 +202,8 @@ def parse_action(payload):
         return None
     acts = payload.get("actions") or []
     a = acts[0] if acts and isinstance(acts[0], dict) else {}
-    if a.get("action_id") != ACTION:
-        return None
     status, _, alert_id = str(a.get("value") or "").partition(":")
-    if status not in STATUSES or not UUID.match(alert_id):
+    if status not in STATUSES or a.get("action_id") != f"{ACTION}_{status}" or not UUID.match(alert_id):
         return None
     user = (payload.get("user") or {}).get("id")
     channel = (payload.get("channel") or {}).get("id")
