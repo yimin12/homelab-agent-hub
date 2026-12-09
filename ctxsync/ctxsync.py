@@ -4,7 +4,8 @@ applies the edits and deletions made in the dashboard. Standard library only; ru
 or a systemd user unit (Linux).
 
 The files here are the master copy. Every loop:
-  1. collect: walk the known locations (model.PATTERNS), hash every file. A file that looks like it holds
+  1. collect: walk the known locations (model.PATTERNS; plugin skills only for the plugins enabled in
+     ~/.claude/settings.json), hash every file. A file that looks like it holds
      a credential (model.looks_secret) is reported as blocked, and its content never leaves the host.
   2. POST /api/sync/manifest; upload the contents the server asks for.
   3. apply the ops it returned: update only if the file still has the hash the edit was based on
@@ -88,21 +89,57 @@ def under_home(p):
     return real == HOME or real.startswith(HOME + os.sep)
 
 
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def plugin_skill_globs():
+    """Skills of the Claude Code plugins that are installed and enabled for the user (not every plugin a
+    marketplace offers), plus the plugins claude.ai syncs down."""
+    plugins = os.path.join(HOME, ".claude", "plugins")
+    enabled = read_json(os.path.join(HOME, ".claude", "settings.json")).get("enabledPlugins") or {}
+    installed = read_json(os.path.join(plugins, "installed_plugins.json")).get("plugins") or {}
+    out = []
+    for key, entries in installed.items():
+        if enabled.get(key) is not True or not isinstance(entries, list):
+            continue
+        for e in entries:
+            path = e.get("installPath") if isinstance(e, dict) else None
+            if isinstance(path, str) and e.get("scope") == "user" and path.startswith(os.path.join(plugins, "cache") + os.sep):
+                out.append(os.path.join(glob.escape(path), "skills", "*", "SKILL.md"))
+    return out + ["~/.claude/plugins/synced/*/*/skills/*/SKILL.md"]
+
+
 def candidates(project_roots):
     pats = ["~/.claude/CLAUDE.md", "~/CLAUDE.md", "~/AGENTS.md", "~/.codex/AGENTS.md", "~/.claude/agents/*.md",
-            "~/.claude/skills/*/SKILL.md", "~/.claude/skills/*/*/SKILL.md", "~/.claude/projects/*/memory/*.md"]
+            "~/.claude/skills/*/SKILL.md", "~/.claude/skills/*/*/SKILL.md",
+            # After ~/.claude/skills: a skill linked from there into ~/.agents/skills is indexed once, under its
+            # ~/.claude path (see `real` below).
+            "~/.agents/skills/*/SKILL.md", "~/.agents/skills/*/*/SKILL.md",
+            "~/.codex/skills/*/SKILL.md", "~/.codex/skills/*/*/SKILL.md",
+            "~/.claude/projects/*/memory/*.md"] + plugin_skill_globs()
     for root in project_roots:
         root = root.rstrip("/")
         pats += [f"{root}/*/CLAUDE.md", f"{root}/*/AGENTS.md", f"{root}/*/.claude/agents/*.md"]
-    seen = set()
+    seen, real = set(), set()
     for pat in pats:
         for p in sorted(glob.glob(os.path.expanduser(pat))):
             if p in seen or not os.path.isfile(p) or not under_home(p):
                 continue
             seen.add(p)
             r = rel(p)
-            if model.safe_path(r):
-                yield p, r
+            if not model.safe_path(r):
+                continue
+            if model.classify(r) == "skill":
+                rp = os.path.realpath(p)
+                if rp in real:
+                    continue
+                real.add(rp)
+            yield p, r
 
 
 def collect(project_roots):
@@ -160,7 +197,7 @@ def drop_memory_pointer(mem_path, op_id):
 def apply_op(op, files):
     """Returns (state, result)."""
     path = op.get("path")
-    if not model.safe_path(path):
+    if not model.writable(path):
         return "failed", "path not allowed on this host"
     abspath = os.path.join(HOME, path[2:])
     if not under_home(abspath if os.path.exists(abspath) else os.path.dirname(abspath)):

@@ -35,7 +35,8 @@ def _check_op(it, action, content, base_sha):
     if it is None:
         raise OpError("no such item")
     if it["readonly"]:
-        raise OpError("read-only: change it through git")
+        raise OpError("read-only: change it in its plugin" if model.read_only(it["path"])
+                      else "read-only: change it through git")
     if it["status"] != "ok" and action == "update":
         raise OpError("this file is blocked (looks like it holds a credential); edit it on the host")
     if action == "update":
@@ -94,7 +95,7 @@ class MemStore:
         if content is None:
             d.update(tokens=0, resident_tokens=0, description="(not indexed: looks like it holds a credential)")
         it.update(d, sha=e.get("sha"), bytes=e.get("bytes"), mtime=e.get("mtime"), status=status,
-                  readonly=readonly or host in READONLY_HOSTS, content=content, indexed_at=time.time())
+                  readonly=readonly or host in READONLY_HOSTS or model.read_only(path), content=content, indexed_at=time.time())
         if content:
             parts = model.chunks(content)
             heads = [f"{d['name']} — {d['description']}\n{p}" for p in parts] or [d["name"]]
@@ -297,7 +298,7 @@ class PgStore:
                 "resident_tokens=EXCLUDED.resident_tokens, status=EXCLUDED.status, readonly=EXCLUDED.readonly, "
                 "content=EXCLUDED.content, mtime=EXCLUDED.mtime, indexed_at=now() RETURNING id",
                 (host, path, d["kind"], d["name"], d["description"], d["scope"], e.get("sha"), e.get("bytes"), d["tokens"],
-                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS, content, e.get("mtime"))).fetchone()
+                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS or model.read_only(path), content, e.get("mtime"))).fetchone()
             iid = row["id"]
             c.execute("DELETE FROM chunks WHERE item_id = %s", (iid,))
             for i, (h, v) in enumerate(zip(heads, vecs)):

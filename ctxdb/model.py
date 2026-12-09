@@ -26,6 +26,13 @@ PATTERNS = [
     ("instructions", re.compile(r"^~/\.codex/AGENTS\.md$")),
     ("agent", re.compile(r"^~/\.claude/agents/[^/]+\.md$")),
     ("skill", re.compile(r"^~/\.claude/skills/(?:[^/]+/){1,2}SKILL\.md$")),
+    # Shared skill folder (npx skills; Codex reads it too) and Codex's own skills.
+    ("skill", re.compile(r"^~/\.agents/skills/(?:[^/]+/){1,2}SKILL\.md$")),
+    ("skill", re.compile(r"^~/\.codex/skills/(?:[^/]+/){1,2}SKILL\.md$")),
+    # Skills that come with a Claude Code plugin: an installed one in the cache (marketplace/plugin/version),
+    # or one synced from claude.ai (sync-id/plugin). Read-only, see READ_ONLY.
+    ("skill", re.compile(r"^~/\.claude/plugins/cache/[^/]+/[^/]+/[^/]+/skills/[^/]+/SKILL\.md$")),
+    ("skill", re.compile(r"^~/\.claude/plugins/synced/[^/]+/[^/]+/skills/[^/]+/SKILL\.md$")),
     ("memory_index", re.compile(r"^~/\.claude/projects/[^/]+/memory/MEMORY\.md$")),
     ("memory", re.compile(r"^~/\.claude/projects/[^/]+/memory/[^/]+\.md$")),
     # Project instruction files: <root>/<project>/CLAUDE.md, AGENTS.md, .claude/agents/*.md. Roots are
@@ -33,6 +40,9 @@ PATTERNS = [
     ("instructions", re.compile(r"^~/(?:[^/.][^/]*/){1,4}(CLAUDE|AGENTS)\.md$")),
     ("agent", re.compile(r"^~/(?:[^/.][^/]*/){1,4}\.claude/agents/[^/]+\.md$")),
 ]
+
+# Indexed but never written: a plugin owns its files and would put them back on its next update.
+READ_ONLY = re.compile(r"^~/\.claude/plugins/")
 
 MAX_BYTES = 256 * 1024
 MEMORY_INDEX_LINES = 200
@@ -63,6 +73,24 @@ def safe_path(path):
         return False
     segs = path[2:].split("/")
     return all(seg not in ("", ".", "..") for seg in segs) and classify(path) is not None
+
+
+def read_only(path):
+    return bool(READ_ONLY.match(path or ""))
+
+
+def writable(path):
+    """A path an op from the dashboard may change on the host."""
+    return safe_path(path) and not read_only(path)
+
+
+def plugin_of(path):
+    """'obsidian' for ~/.claude/plugins/cache/<marketplace>/obsidian/<version>/..., 'engineering' for
+    ~/.claude/plugins/synced/<id>/engineering~g2/...; None outside plugins."""
+    parts = path.split("/")
+    if len(parts) > 5 and parts[1:3] == [".claude", "plugins"] and parts[3] in ("cache", "synced"):
+        return parts[5].split("~")[0]
+    return None
 
 
 def sha(text):
@@ -116,7 +144,7 @@ def scope_of(path):
         # it cannot be decoded back (".../demo-finance" and ".../mch/brain" look the same). Keep the key as it
         # is, without the home-directory prefix: "-Users-me-project-demo-finance" -> "project-demo-finance".
         return re.sub(r"^-(Users|home)-[^-]+-", "", m.group(1))[-60:] or "global"
-    if re.match(r"^~/(\.claude/(CLAUDE\.md|agents/|skills/)|AGENTS\.md$|CLAUDE\.md$|\.codex/)", path):
+    if re.match(r"^~/(\.claude/(CLAUDE\.md|agents/|skills/|plugins/)|AGENTS\.md$|CLAUDE\.md$|\.codex/|\.agents/)", path):
         return "global"
     parts = (path[2:] if path.startswith("~/") else path).split("/")
     return "/".join(parts[:-1]) if len(parts) > 1 else "global"
@@ -134,6 +162,9 @@ def describe(path, text, kind=None):
     else:
         default = parts[-1].rsplit(".", 1)[0]
     name = fm.get("name") or default
+    plugin = plugin_of(path) if kind == "skill" else None
+    if plugin and not name.startswith(plugin + ":"):
+        name = f"{plugin}:{name}"  # how Claude Code names a plugin skill
     desc = fm.get("description", "")
     if not desc:
         for line in body.splitlines():

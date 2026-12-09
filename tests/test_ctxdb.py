@@ -56,8 +56,23 @@ class Model(unittest.TestCase):
         self.assertEqual(model.scope_of("~/.claude/projects/-home-user-projects-vedio-converter/memory/MEMORY.md"),
                          "projects-vedio-converter")
         self.assertEqual(c("~/project/vc/.claude/agents/a.md"), "agent")
-        for bad in ("~/.ssh/config", "~/.claude/settings.json", "~/project/x/README.md", "~/.claude/skills/x/ref.md"):
+        for bad in ("~/.ssh/config", "~/.claude/settings.json", "~/project/x/README.md", "~/.claude/skills/x/ref.md",
+                    "~/.claude/plugins/marketplaces/m/plugins/p/skills/s/SKILL.md", "~/.agents/skills/x/ref.md"):
             self.assertIsNone(c(bad), bad)
+
+    def test_more_skill_locations(self):
+        plug, synced = "~/.claude/plugins/cache/obsidian-skills/obsidian/1.0.1/skills/defuddle/SKILL.md", "~/.claude/plugins/synced/sid/engineering~g2/skills/debug/SKILL.md"
+        for p in ("~/.agents/skills/tdd/SKILL.md", "~/.codex/skills/paper-intake/SKILL.md", plug, synced):
+            self.assertEqual(model.classify(p), "skill", p)
+            self.assertEqual(model.scope_of(p), "global", p)
+        # plugin skills are named the way Claude Code shows them, and are never written from the dashboard
+        self.assertEqual(model.describe(plug, "---\nname: defuddle\ndescription: d\n---\n")["name"], "obsidian:defuddle")
+        self.assertEqual(model.describe(synced, "# Debug\n")["name"], "engineering:debug")
+        self.assertEqual(model.describe("~/.codex/skills/paper-intake/SKILL.md", "x")["name"], "paper-intake")
+        for p in (plug, synced):
+            self.assertTrue(model.safe_path(p) and model.read_only(p) and not model.writable(p), p)
+        self.assertTrue(model.writable("~/.agents/skills/tdd/SKILL.md"))
+        self.assertFalse(model.read_only("~/.claude/skills/grill-me/SKILL.md"))
 
     def test_safe_path(self):
         self.assertTrue(model.safe_path("~/.claude/agents/a.md"))
@@ -176,6 +191,15 @@ class StoreSuite:
         self.assertTrue(it["readonly"])
         with self.assertRaises(OpError):
             s.create_op(iid, "delete", None, it["sha"])
+
+    def test_readonly_plugin_skill(self):
+        s = self.s
+        iid = s.upsert("mbp", "~/.claude/plugins/cache/obsidian-skills/obsidian/1.0.1/skills/defuddle/SKILL.md", SKILL)
+        it = s.get_item(iid)
+        self.assertTrue(it["readonly"])
+        with self.assertRaisesRegex(OpError, "plugin"):
+            s.create_op(iid, "update", SKILL + "x", it["sha"])
+        self.assertFalse(s.get_item(s.upsert("mbp", "~/.codex/skills/a/SKILL.md", SKILL))["readonly"])
 
     def test_everything_is_json(self):
         s = self.s
@@ -469,6 +493,43 @@ class Daemon(unittest.TestCase):
         self.w("~/.claude/agents/big.md", "中" * (model.MAX_BYTES // 3 + 10))
         files = ctxsync.collect([])
         self.assertTrue(files["~/.claude/agents/big.md"]["blocked"])
+
+    def test_finds_plugin_codex_and_shared_skills(self):
+        home = self.home
+        # ~/.agents/skills: one skill linked into ~/.claude/skills (index it once), one only there
+        self.w("~/.agents/skills/linked/SKILL.md", SKILL)
+        os.symlink(os.path.join(home, ".agents/skills/linked"), os.path.join(home, ".claude/skills/linked"))
+        self.w("~/.agents/skills/own/SKILL.md", SKILL)
+        self.w("~/.codex/skills/paper/SKILL.md", SKILL)
+        self.w("~/.codex/skills/.system/builtin/SKILL.md", SKILL)  # Codex's bundled skills: not ours
+        # plugins: enabled + installed -> indexed; disabled, project-scoped or only in a marketplace -> not
+        cache = os.path.join(home, ".claude/plugins/cache")
+        for plug in ("on", "off", "proj"):
+            self.w(f"~/.claude/plugins/cache/m/{plug}/1.0/skills/s/SKILL.md", SKILL)
+        self.w("~/.claude/plugins/marketplaces/m/plugins/on/skills/s/SKILL.md", SKILL)
+        self.w("~/.claude/plugins/synced/sid/eng~g2/skills/debug/SKILL.md", SKILL)
+        self.w("~/.claude/plugins/installed_plugins.json", json.dumps({"version": 2, "plugins": {
+            "on@m": [{"scope": "user", "installPath": f"{cache}/m/on/1.0"}],
+            "off@m": [{"scope": "user", "installPath": f"{cache}/m/off/1.0"}],
+            "proj@m": [{"scope": "project", "installPath": f"{cache}/m/proj/1.0"}],
+            "bad@m": ["not a dict", {"scope": "user", "installPath": "/etc"}]}}))
+        self.w("~/.claude/settings.json", json.dumps({"enabledPlugins": {"on@m": True, "off@m": False, "proj@m": True,
+                                                                         "bad@m": True}}))
+        skills = sorted(p for p in ctxsync.collect([]) if model.classify(p) == "skill")
+        self.assertEqual(skills, sorted([
+            "~/.claude/skills/grill-me/SKILL.md", "~/.claude/skills/linked/SKILL.md", "~/.agents/skills/own/SKILL.md",
+            "~/.codex/skills/paper/SKILL.md", "~/.claude/plugins/cache/m/on/1.0/skills/s/SKILL.md",
+            "~/.claude/plugins/synced/sid/eng~g2/skills/debug/SKILL.md"]))
+
+        # a plugin skill is indexed read-only and the host refuses to write it even if an op arrives
+        ctxsync.once(self.c, [])
+        plug = "~/.claude/plugins/cache/m/on/1.0/skills/s/SKILL.md"
+        self.assertTrue(self.item(plug)["readonly"])
+        self.assertEqual(self.item(plug)["name"], "on:grill-me")
+        files = ctxsync.collect([])
+        state, _ = ctxsync.apply_op({"id": 7, "action": "delete", "path": plug, "base_sha": files[plug]["sha"]}, files)
+        self.assertEqual(state, "failed")
+        self.assertTrue(os.path.exists(os.path.join(home, plug[2:])))
 
     def test_rejects_forged_op_paths(self):
         files = ctxsync.collect([])
