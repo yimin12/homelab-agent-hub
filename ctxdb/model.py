@@ -75,10 +75,14 @@ def safe_path(path):
     return all(seg not in ("", ".", "..") for seg in segs) and classify(path) is not None
 
 
+# Control characters and bidi controls: a host could make a path read differently from what it is.
+UNSHOWABLE = re.compile("[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def home_rel(path):
     """Any plain "~/..." path (no traversal): where an indexed file really lives when it is reached through a
     link. Only shown and linked to, never written, so it need not be a known kind."""
-    if not (isinstance(path, str) and path.startswith("~/") and len(path) <= 1024 and "\x00" not in path):
+    if not (isinstance(path, str) and path.startswith("~/") and len(path) <= 1024) or UNSHOWABLE.search(path):
         return False
     return all(seg not in ("", ".", "..") for seg in path[2:].split("/"))
 

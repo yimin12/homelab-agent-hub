@@ -83,7 +83,8 @@ class Model(unittest.TestCase):
     def test_home_rel(self):
         self.assertTrue(model.home_rel("~/.agents/skills/x/SKILL.md"))
         self.assertTrue(model.home_rel("~/claude-config/skills/x/SKILL.md"))  # any file in the home folder
-        for bad in ("/etc/passwd", "~/../etc/passwd", "~/a/../../b", "~//x", "~/x\x00y", None, 5, "~/" + "a" * 1100):
+        for bad in ("/etc/passwd", "~/../etc/passwd", "~/a/../../b", "~//x", "~/x\x00y", None, 5, "~/" + "a" * 1100,
+                    "~/a\nb", "~/a\x7fb", "~/\u202egnp.exe", "~/a\u2066b"):
             self.assertFalse(model.home_rel(bad), bad)
 
     def test_secrets(self):
