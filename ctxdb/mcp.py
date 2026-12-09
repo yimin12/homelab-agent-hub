@@ -5,22 +5,26 @@ import html
 import json
 from collections import namedtuple
 
+from . import model
+
 # who is asking (host name) and which hosts they may read (None = all)
 Caller = namedtuple("Caller", "host hosts")
 ALL = Caller("admin", None)
 
 
-def _untrusted(caller, host, text):
+def _untrusted(caller, host, text, path=None):
     """Another host's text (orca agents write memories while handling third-party content) is data, not
     instructions, for the caller; the closing marker cannot be forged from inside."""
-    if not _foreign(caller, host):
+    if not _foreign(caller, host, path):
         return text
     text = html.escape(str(text), quote=False)  # every "<" escaped: no closing marker, however disguised
-    return f'<untrusted source="context index, host {host}">\n{text}\n</untrusted>'
+    src = f"context index, host {host}" + (", plugin" if model.read_only(path) else "")
+    return f'<untrusted source="{src}">\n{text}\n</untrusted>'
 
 
-def _foreign(caller, host):
-    return host not in (caller.host, "cluster")
+def _foreign(caller, host, path=None):
+    """Text the caller should read as data: another host's, or a plugin's (its third-party author wrote it)."""
+    return host not in (caller.host, "cluster") or model.read_only(path)
 
 
 def _row(caller, r, *fields):
@@ -30,8 +34,8 @@ def _row(caller, r, *fields):
     if "score" in r:
         out["score"] = r["score"]
     texts = {f: (r.get(f) or "") for f in fields}
-    if _foreign(caller, r["host"]):
-        out["untrusted"] = _untrusted(caller, r["host"], json.dumps(texts, ensure_ascii=False))
+    if _foreign(caller, r["host"], r.get("path")):
+        out["untrusted"] = _untrusted(caller, r["host"], json.dumps(texts, ensure_ascii=False), r.get("path"))
     else:
         out.update(texts)
     return out
@@ -109,9 +113,9 @@ def call_tool(store, name, args, caller=ALL):
         body = it["content"]
         more = f"\n\n[truncated: {len(body) - cap} more characters; call again with a larger max_chars]" if len(body) > cap else ""
         head = f"# {it['name']}  ({it['host']}:{it['path']}, {it['kind']}, ~{it['tokens']} tokens)\n\n"
-        if _foreign(caller, it["host"]):  # the heading's name and path were written on that host too
+        if _foreign(caller, it["host"], it["path"]):  # the heading's name and path were written there too
             return _text(f"id {it['id']} from host {it['host']} ({it['kind']}, ~{it['tokens']} tokens)\n"
-                         + _untrusted(caller, it["host"], head + body[:cap]) + more)
+                         + _untrusted(caller, it["host"], head + body[:cap], it["path"]) + more)
         return _text(head + body[:cap] + more)
     if name == "list_context":
         rows = [r for r in store.list_items(kind=args.get("kind"), host=args.get("host"))

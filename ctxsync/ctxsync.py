@@ -89,20 +89,24 @@ def under_home(p):
     return real == HOME or real.startswith(HOME + os.sep)
 
 
-def read_json(path):
+def read_json(path, key):
+    """`key` of the JSON object in `path`, if it is an object; {} otherwise. A file in a shape this does not
+    know must cost the plugin skills only, never the whole sync."""
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            d = json.load(fh)
     except (OSError, ValueError):
         return {}
+    v = d.get(key) if isinstance(d, dict) else None
+    return v if isinstance(v, dict) else {}
 
 
 def plugin_skill_globs():
     """Skills of the Claude Code plugins that are installed and enabled for the user (not every plugin a
     marketplace offers), plus the plugins claude.ai syncs down."""
     plugins = os.path.join(HOME, ".claude", "plugins")
-    enabled = read_json(os.path.join(HOME, ".claude", "settings.json")).get("enabledPlugins") or {}
-    installed = read_json(os.path.join(plugins, "installed_plugins.json")).get("plugins") or {}
+    enabled = read_json(os.path.join(HOME, ".claude", "settings.json"), "enabledPlugins")
+    installed = read_json(os.path.join(plugins, "installed_plugins.json"), "plugins")
     out = []
     for key, entries in installed.items():
         if enabled.get(key) is not True or not isinstance(entries, list):
@@ -226,11 +230,14 @@ def apply_op(op, files):
         target = abspath
         if model.classify(path) == "skill":
             target = os.path.dirname(abspath)  # a skill is its whole folder (or the symlink to it)
+        linked = os.path.islink(target)
         dest = backup(target, op["id"])
         shutil.move(target, dest)
         if model.classify(path) == "memory":
             drop_memory_pointer(abspath, op["id"])
-        return "done", f"moved to {rel(dest)}"
+        # A link out of ~/.claude/skills (usually into ~/.agents/skills, which Codex reads): only the link goes,
+        # and the folder it pointed to is indexed under its own path on the next pass.
+        return "done", f"moved to {rel(dest)}" + ("; that was a link, the folder it points to is still there" if linked else "")
     return "failed", "unknown action"
 
 

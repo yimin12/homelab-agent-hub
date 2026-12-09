@@ -76,7 +76,7 @@ def safe_path(path):
 
 
 def read_only(path):
-    return bool(READ_ONLY.match(path or ""))
+    return isinstance(path, str) and bool(READ_ONLY.match(path))
 
 
 def writable(path):
