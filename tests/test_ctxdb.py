@@ -80,6 +80,12 @@ class Model(unittest.TestCase):
                     "~/.claude/skills/./SKILL.md", "~/./CLAUDE.md"):
             self.assertFalse(model.safe_path(bad), bad)
 
+    def test_home_rel(self):
+        self.assertTrue(model.home_rel("~/.agents/skills/x/SKILL.md"))
+        self.assertTrue(model.home_rel("~/claude-config/skills/x/SKILL.md"))  # any file in the home folder
+        for bad in ("/etc/passwd", "~/../etc/passwd", "~/a/../../b", "~//x", "~/x\x00y", None, 5, "~/" + "a" * 1100):
+            self.assertFalse(model.home_rel(bad), bad)
+
     def test_secrets(self):
         self.assertTrue(model.looks_secret(f"key {FAKE_KEY}"))
         self.assertTrue(model.looks_secret("PASSWORD=Abcdefghijklmnop1234"))
@@ -192,6 +198,17 @@ class StoreSuite:
         with self.assertRaises(OpError):
             s.create_op(iid, "delete", None, it["sha"])
 
+    def test_real_path_follows_the_manifest(self):
+        s, p = self.s, "~/.claude/skills/linked/SKILL.md"
+        iid = s.upsert("mbp", p, SKILL, real="~/.agents/skills/linked/SKILL.md")
+        self.assertEqual(s.get_item(iid)["real_path"], "~/.agents/skills/linked/SKILL.md")
+        # the link now points elsewhere, the content is the same: updated without asking for the content again
+        self.assertEqual(s.manifest("mbp", [{"path": p, "sha": model.sha(SKILL), "real": "~/x/linked/SKILL.md"}]), [])
+        self.assertEqual(s.get_item(iid)["real_path"], "~/x/linked/SKILL.md")
+        self.assertEqual(s.manifest("mbp", [{"path": p, "sha": model.sha(SKILL)}]), [])  # no longer a link
+        self.assertIsNone(s.get_item(iid)["real_path"])
+        self.assertIn("real_path", s.list_items()[0])
+
     def test_readonly_plugin_skill(self):
         s = self.s
         iid = s.upsert("mbp", "~/.claude/plugins/cache/obsidian-skills/obsidian/1.0.1/skills/defuddle/SKILL.md", SKILL)
@@ -300,6 +317,15 @@ class Api(unittest.TestCase):
             {"path": "~/.claude/agents/a.md", "content": f"leak {FAKE_KEY}"}]}, self.mbp)
         self.assertEqual(r["indexed"], 0)
         self.assertEqual(self.store.list_items(), [])
+        # where a link points is only a "~/..." path; anything else is dropped, the file still indexed
+        for real, want in (("/etc/shadow", None), ("~/../x", None), (["~/a"], None), ("~/.agents/skills/a/SKILL.md",
+                                                                                      "~/.agents/skills/a/SKILL.md")):
+            call(self.url + "/api/sync/upload", "POST", {"files": [
+                {"path": "~/.claude/agents/a.md", "content": "agent", "real": real}]}, self.mbp)
+            self.assertEqual(self.store.list_items()[0]["real_path"], want, real)
+            call(self.url + "/api/sync/manifest", "POST", {"files": [
+                {"path": "~/.claude/agents/a.md", "sha": model.sha("agent"), "real": real}]}, self.mbp)
+            self.assertEqual(self.store.list_items()[0]["real_path"], want, real)
 
     def test_admin_flow_and_mcp(self):
         call(self.url + "/api/sync/manifest", "POST", {"files": [
@@ -530,6 +556,8 @@ class Daemon(unittest.TestCase):
         plug = "~/.claude/plugins/cache/m/on/1.0/skills/s/SKILL.md"
         self.assertTrue(self.item(plug)["readonly"])
         self.assertEqual(self.item(plug)["name"], "on:grill-me")
+        self.assertEqual(self.item("~/.claude/skills/linked/SKILL.md")["real_path"], "~/.agents/skills/linked/SKILL.md")
+        self.assertIsNone(self.item("~/.claude/skills/grill-me/SKILL.md")["real_path"])
         files = ctxsync.collect([])
         state, _ = ctxsync.apply_op({"id": 7, "action": "delete", "path": plug, "base_sha": files[plug]["sha"]}, files)
         self.assertEqual(state, "failed")

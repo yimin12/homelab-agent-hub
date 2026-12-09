@@ -163,8 +163,9 @@ def collect(project_roots):
         blocked = not text and bool(raw) or model.looks_secret(text)
         if blocked:
             text = raw.decode("utf-8", "replace")
+        real = rel(os.path.realpath(p))  # differs when the file is reached through a link
         files[r] = {"path": r, "abs": p, "sha": model.sha(text), "bytes": len(raw), "mtime": st.st_mtime,
-                    "blocked": blocked, "text": None if blocked else text}
+                    "blocked": blocked, "text": None if blocked else text, "real": real if real != r else None}
     return files
 
 
@@ -274,13 +275,13 @@ def once(client, roots):
 
 def _once(client, roots):
     files = collect(roots)
-    man = [{k: f[k] for k in ("path", "sha", "bytes", "mtime", "blocked")} for f in files.values()]
+    man = [{k: f[k] for k in ("path", "sha", "bytes", "mtime", "blocked", "real")} for f in files.values()]
     resp = client.post("/api/sync/manifest", {"version": VERSION, "files": man})
     need = [p for p in resp.get("need", []) if p in files and not files[p]["blocked"]]
     batch, size = [], 0
     for p in need:
         f = files[p]
-        batch.append({"path": p, "content": f["text"], "mtime": f["mtime"]})
+        batch.append({"path": p, "content": f["text"], "mtime": f["mtime"], "real": f["real"]})
         size += f["bytes"]
         if size > 2_000_000:
             client.post("/api/sync/upload", {"files": batch})

@@ -21,7 +21,7 @@ class OpError(ValueError):
 
 
 def _row_public(it, content=False):
-    keys = ["id", "host", "path", "kind", "name", "description", "scope", "sha", "bytes", "tokens",
+    keys = ["id", "host", "path", "real_path", "kind", "name", "description", "scope", "sha", "bytes", "tokens",
             "resident_tokens", "status", "readonly", "mtime", "indexed_at"]
     out = {k: it.get(k) for k in keys}
     if content:
@@ -72,18 +72,18 @@ class MemStore:
                     self._put(host, e["path"], None, e, status="blocked")
                 elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                     need.append(e["path"])
-                elif it["scope"] != model.scope_of(e["path"]):  # rule changed since indexing; no re-embed needed
-                    it["scope"] = model.scope_of(e["path"])
+                else:  # metadata that can change without the content: no re-embed needed
+                    it.update(scope=model.scope_of(e["path"]), real_path=e.get("real"))
             for iid, it in list(self.items.items()):
                 if it["host"] == host and it["path"] not in seen:
                     self.items.pop(iid)
                     self.chunks.pop(iid, None)
             return need
 
-    def upsert(self, host, path, content, mtime=None, readonly=False, kind=None):
+    def upsert(self, host, path, content, mtime=None, readonly=False, kind=None, real=None):
         with self.lock:
             return self._put(host, path, content, {"sha": model.sha(content), "bytes": len(content.encode()),
-                                                   "mtime": mtime}, readonly=readonly, kind=kind)
+                                                   "mtime": mtime, "real": real}, readonly=readonly, kind=kind)
 
     def _put(self, host, path, content, e, status="ok", readonly=False, kind=None):
         it = self._find(host, path)
@@ -94,7 +94,7 @@ class MemStore:
         d = model.describe(path, content or "", kind)
         if content is None:
             d.update(tokens=0, resident_tokens=0, description="(not indexed: looks like it holds a credential)")
-        it.update(d, sha=e.get("sha"), bytes=e.get("bytes"), mtime=e.get("mtime"), status=status,
+        it.update(d, sha=e.get("sha"), bytes=e.get("bytes"), mtime=e.get("mtime"), status=status, real_path=e.get("real"),
                   readonly=readonly or host in READONLY_HOSTS or model.read_only(path), content=content, indexed_at=time.time())
         if content:
             parts = model.chunks(content)
@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS items (
   description text NOT NULL DEFAULT '', scope text NOT NULL DEFAULT 'global', sha text, bytes int, tokens int NOT NULL DEFAULT 0,
   resident_tokens int NOT NULL DEFAULT 0, status text NOT NULL DEFAULT 'ok', readonly boolean NOT NULL DEFAULT false,
   content text, mtime double precision, indexed_at timestamptz NOT NULL DEFAULT now(), UNIQUE (host, path));
+ALTER TABLE items ADD COLUMN IF NOT EXISTS real_path text;
 CREATE TABLE IF NOT EXISTS chunks (
   item_id bigint NOT NULL REFERENCES items(id) ON DELETE CASCADE, ord int NOT NULL, text text NOT NULL,
   embedding vector(%(dim)s) NOT NULL, PRIMARY KEY (item_id, ord));
@@ -235,7 +236,7 @@ def _vec(v):
 
 
 class PgStore:
-    ITEM_COLS = ("id, host, path, kind, name, description, scope, sha, bytes, tokens, resident_tokens, status, "
+    ITEM_COLS = ("id, host, path, real_path, kind, name, description, scope, sha, bytes, tokens, resident_tokens, status, "
                  "readonly, mtime, extract(epoch from indexed_at)::float8 AS indexed_at")
 
     def __init__(self, dsn, embedder):
@@ -263,7 +264,7 @@ class PgStore:
 
     def manifest(self, host, entries):
         paths = [e["path"] for e in entries]
-        cur = {r["path"]: r for r in self._q("SELECT path, sha, status, scope FROM items WHERE host = %s", (host,))}
+        cur = {r["path"]: r for r in self._q("SELECT path, sha, status, scope, real_path FROM items WHERE host = %s", (host,))}
         need = []
         for e in entries:
             it = cur.get(e["path"])
@@ -272,15 +273,16 @@ class PgStore:
                     self._put(host, e["path"], None, e, status="blocked")
             elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                 need.append(e["path"])
-            if it and it["scope"] != model.scope_of(e["path"]):  # rule changed since indexing; no re-embed needed
-                self._q("UPDATE items SET scope = %s WHERE host = %s AND path = %s",
-                        (model.scope_of(e["path"]), host, e["path"]))
+            # metadata that can change without the content (the scope rule, where a link points): no re-embed
+            if it and (it["scope"], it["real_path"]) != (model.scope_of(e["path"]), e.get("real")):
+                self._q("UPDATE items SET scope = %s, real_path = %s WHERE host = %s AND path = %s",
+                        (model.scope_of(e["path"]), e.get("real"), host, e["path"]))
         self._q("DELETE FROM items WHERE host = %s AND NOT (path = ANY(%s))", (host, paths))
         return need
 
-    def upsert(self, host, path, content, mtime=None, readonly=False, kind=None):
+    def upsert(self, host, path, content, mtime=None, readonly=False, kind=None, real=None):
         return self._put(host, path, content, {"sha": model.sha(content), "bytes": len(content.encode()),
-                                               "mtime": mtime}, readonly=readonly, kind=kind)
+                                               "mtime": mtime, "real": real}, readonly=readonly, kind=kind)
 
     def _put(self, host, path, content, e, status="ok", readonly=False, kind=None):
         d = model.describe(path, content or "", kind)
@@ -292,13 +294,14 @@ class PgStore:
         with self.pool.connection() as c, c.transaction():
             row = c.execute(
                 "INSERT INTO items (host, path, kind, name, description, scope, sha, bytes, tokens, resident_tokens, status, "
-                "readonly, content, mtime, indexed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, now()) "
+                "readonly, content, mtime, real_path, indexed_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, now()) "
                 "ON CONFLICT (host, path) DO UPDATE SET kind=EXCLUDED.kind, name=EXCLUDED.name, description=EXCLUDED.description, "
                 "scope=EXCLUDED.scope, sha=EXCLUDED.sha, bytes=EXCLUDED.bytes, tokens=EXCLUDED.tokens, "
                 "resident_tokens=EXCLUDED.resident_tokens, status=EXCLUDED.status, readonly=EXCLUDED.readonly, "
-                "content=EXCLUDED.content, mtime=EXCLUDED.mtime, indexed_at=now() RETURNING id",
+                "content=EXCLUDED.content, mtime=EXCLUDED.mtime, real_path=EXCLUDED.real_path, indexed_at=now() RETURNING id",
                 (host, path, d["kind"], d["name"], d["description"], d["scope"], e.get("sha"), e.get("bytes"), d["tokens"],
-                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS or model.read_only(path), content, e.get("mtime"))).fetchone()
+                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS or model.read_only(path), content, e.get("mtime"),
+                 e.get("real"))).fetchone()
             iid = row["id"]
             c.execute("DELETE FROM chunks WHERE item_id = %s", (iid,))
             for i, (h, v) in enumerate(zip(heads, vecs)):

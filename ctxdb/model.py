@@ -75,6 +75,14 @@ def safe_path(path):
     return all(seg not in ("", ".", "..") for seg in segs) and classify(path) is not None
 
 
+def home_rel(path):
+    """Any plain "~/..." path (no traversal): where an indexed file really lives when it is reached through a
+    link. Only shown and linked to, never written, so it need not be a known kind."""
+    if not (isinstance(path, str) and path.startswith("~/") and len(path) <= 1024 and "\x00" not in path):
+        return False
+    return all(seg not in ("", ".", "..") for seg in path[2:].split("/"))
+
+
 def read_only(path):
     return isinstance(path, str) and bool(READ_ONLY.match(path))
 

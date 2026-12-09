@@ -175,7 +175,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not model.safe_path(f.get("path")) or not re.fullmatch(r"[0-9a-f]{64}", str(f.get("sha", ""))):
                     continue  # the daemon and the server share model.py; anything else is ignored, not trusted
                 entries.append({"path": f["path"], "sha": f["sha"], "bytes": int(f.get("bytes") or 0),
-                                "mtime": float(f.get("mtime") or 0), "blocked": bool(f.get("blocked"))})
+                                "mtime": float(f.get("mtime") or 0), "blocked": bool(f.get("blocked")),
+                                "real": f["real"] if model.home_rel(f.get("real")) else None})
             need = STORE.manifest(host, entries)
             STORE.touch_host(host, {"files": len(entries), "version": str(b.get("version", ""))[:40]})
             ops = [{k: o[k] for k in ("id", "path", "kind", "action", "content", "base_sha")} for o in STORE.pending_ops(host)]
@@ -189,7 +190,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if model.looks_secret(text):  # the daemon should have blocked it; never store it either way
                     log(f"refused upload that looks like a credential: {host}:{p}")
                     continue
-                STORE.upsert(host, p, text, mtime=float(f.get("mtime") or 0))
+                STORE.upsert(host, p, text, mtime=float(f.get("mtime") or 0),
+                             real=f["real"] if model.home_rel(f.get("real")) else None)
                 n += 1
             return self.send(200, {"indexed": n})
         m = re.fullmatch(r"ops/(\d+)", sub)
