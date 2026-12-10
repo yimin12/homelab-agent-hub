@@ -1,8 +1,8 @@
 """Skill advisor (POST /api/admin/ask): given a need in plain words ("把 B 站课程转成中文笔记"), say which tool and
 which skill get closest, and how. Standard library only.
 
-  1. catalog: every skill (deduped by name, the mbp copy preferred) and the tools of the newest
-     ~/agent-skills/tools.json item.
+  1. catalog: every skill (deduped by name, the mbp copy preferred) and the tools of the
+     ~/agent-skills/tools.json item from mbp (another host's copy only when mbp has none).
   2. the local model (Ollama on the GPU box, qwen3.5) answers in a fixed JSON schema;
   3. if it is unreachable, too slow or its answer does not hold up, Claude Haiku answers the same schema,
      but only when ANTHROPIC_API_KEY is set;
@@ -12,6 +12,7 @@ which skill get closest, and how. Standard library only.
 Skill descriptions are third-party text: the catalog goes to the model inside <catalog> as data, and every
 name the model returns must exist in the catalog (unknown picks are dropped). The question is never logged.
 """
+import http.client
 import json
 import os
 import socket
@@ -25,10 +26,13 @@ from . import model
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://192.168.10.61:11434").rstrip("/")
 OLLAMA_MODEL = "qwen3.5"
-OLLAMA_TIMEOUT = 60
+OLLAMA_TIMEOUT = 45
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MODEL = "claude-haiku-5-5"
-ANTHROPIC_TIMEOUT = 60
+ANTHROPIC_TIMEOUT = 30
+# The whole ask, fallback included, ends inside this budget so the 503 with candidates reaches the dashboard
+# (its proxy waits 90 s) and the slot is free again.
+ASK_BUDGET = 80
 DESC_MAX = 240
 MAX_PICKS = 4
 QUESTION_MAX = 2000
@@ -102,6 +106,9 @@ def build_catalog(store):
                        "hosts": sorted(e["hosts"]), "item_id": best["id"]})
     tools = []
     rows = [r for r in store.list_items(kind="tools") if r.get("status") == "ok"]
+    # mtime is host-supplied: a host that reads third-party content must not replace mbp's catalog by
+    # claiming a newer file, so mbp's copy wins whenever it exists.
+    rows = [r for r in rows if r["host"] == PREFERRED_HOST] or rows
     if rows:
         newest = max(rows, key=lambda r: (r.get("mtime") or 0, r.get("indexed_at") or 0, r["id"]))
         it = store.get_item(newest["id"]) or {}
@@ -187,16 +194,16 @@ def _post(url, body, headers, timeout):
         raise Failed("unreachable") from None
     except ValueError:
         raise Failed("invalid") from None  # the HTTP answer itself is not JSON
-    except OSError:
+    except (OSError, http.client.HTTPException):  # e.g. IncompleteRead when the server drops mid-answer
         raise Failed("unreachable") from None
 
 
-def ask_ollama(question, cat):
+def ask_ollama(question, cat, timeout=OLLAMA_TIMEOUT):
     d = _post(OLLAMA_URL + "/api/chat", {
         "model": OLLAMA_MODEL, "stream": False, "think": False, "format": SCHEMA,
         "options": {"num_ctx": 16384, "temperature": 0.2},
         "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": messages(question, cat)}],
-    }, {}, OLLAMA_TIMEOUT)
+    }, {}, timeout)
     content = (d.get("message") or {}).get("content") if isinstance(d, dict) else None
     try:
         return validate(content if isinstance(content, str) else None, cat)
@@ -204,13 +211,13 @@ def ask_ollama(question, cat):
         raise Failed(f"invalid ({exc})") from None
 
 
-def ask_anthropic(question, cat, key):
+def ask_anthropic(question, cat, key, timeout=ANTHROPIC_TIMEOUT):
     d = _post(ANTHROPIC_URL, {
         "model": ANTHROPIC_MODEL, "max_tokens": 2000, "temperature": 0.2, "system": SYSTEM,
         "tools": [{"name": "answer", "description": "Give the recommendation.", "input_schema": SCHEMA}],
         "tool_choice": {"type": "tool", "name": "answer"},
         "messages": [{"role": "user", "content": messages(question, cat)}],
-    }, {"x-api-key": key, "anthropic-version": "2023-06-01"}, ANTHROPIC_TIMEOUT)
+    }, {"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout)
     blocks = d.get("content") if isinstance(d, dict) else None
     ans = None
     for b in blocks if isinstance(blocks, list) else []:
@@ -252,8 +259,9 @@ def ask(store, question, actor=""):
     """The answer dict, or raises AskUnavailable. `question` is checked by the caller (1-2000 chars)."""
     cat = build_catalog(store)
     t0 = time.monotonic()
+    deadline = t0 + ASK_BUDGET
     try:
-        ans = ask_ollama(question, cat)
+        ans = ask_ollama(question, cat, min(OLLAMA_TIMEOUT, ASK_BUDGET))
         ms = int((time.monotonic() - t0) * 1000)
         log(f"{OLLAMA_MODEL} answered in {ms} ms ({len(ans['picks'])} picks) for {actor or '?'}")
         return {"model": OLLAMA_MODEL, "ms": ms, **ans}
@@ -265,8 +273,12 @@ def ask(store, question, actor=""):
         log("no ANTHROPIC_API_KEY: no fallback")
         raise AskUnavailable(f"local model: {reason}; no fallback configured", candidates(store, question, cat))
     t1 = time.monotonic()
+    left = deadline - t1 - 5  # keep a few seconds for the candidates
+    if left < 5:
+        log("no time left for the fallback")
+        raise AskUnavailable(f"local model: {reason}; no time left for {ANTHROPIC_MODEL}", candidates(store, question, cat))
     try:
-        ans = ask_anthropic(question, cat, key)
+        ans = ask_anthropic(question, cat, key, min(ANTHROPIC_TIMEOUT, left))
     except Failed as exc:
         log(f"fallback {ANTHROPIC_MODEL} failed after {int((time.monotonic() - t1) * 1000)} ms: {exc}")
         raise AskUnavailable(f"local model: {reason}; {ANTHROPIC_MODEL}: {exc}",

@@ -206,28 +206,34 @@ def describe(path, text, kind=None):
 
 
 def parse_tools(text):
-    """The tools in a tools.json: [{name, description}]. Accepts a list of objects, {"tools": [...]} or
-    {"<name>": {...} | "<description>"}. Returns [] when the text is not JSON or has no tool in it."""
+    """The tools in a tools.json: [{name, description}]. Accepts {"tools": [...]} (agent-skills' format) or a bare
+    list of objects; anything else, or text that is not JSON, gives []. Whitespace in names and descriptions is
+    collapsed to single spaces, so no tool can add lines of its own to the advisor's catalog."""
     import json
+
+    def flat(v):
+        return " ".join(v.split()) if isinstance(v, str) else ""
 
     try:
         d = json.loads(text)
     except (TypeError, ValueError):
         return []
-    if isinstance(d, dict) and "tools" in d:
-        d = d["tools"]
     if isinstance(d, dict):
-        d = [{"name": k, **(v if isinstance(v, dict) else {"description": v})} for k, v in d.items()]
+        d = d.get("tools")
     out, seen = [], set()
     for t in d if isinstance(d, list) else []:
         if not isinstance(t, dict):
             continue
-        name = t.get("name") or t.get("id") or t.get("command")
-        if not isinstance(name, str) or not name.strip() or name.strip() in seen:
+        name = flat(t.get("name") or t.get("id") or t.get("command"))[:100]
+        if not name or name in seen:
             continue
-        desc = next((t[k] for k in ("description", "desc", "summary", "purpose") if isinstance(t.get(k), str)), "")
-        seen.add(name.strip())
-        out.append({"name": name.strip()[:100], "description": desc.strip()})
+        desc = next((flat(t[k]) for k in ("what", "description", "desc", "summary", "purpose") if flat(t.get(k))), "")
+        hosts = [flat(h) for h in t.get("hosts") or [] if flat(h)] if isinstance(t.get("hosts"), list) else []
+        tags = [x for x in (flat(t.get("kind")), ", ".join(hosts)) if x]
+        if flat(t.get("skill")):
+            tags.append("skill " + flat(t.get("skill")))
+        seen.add(name)
+        out.append({"name": name, "description": (f"[{'; '.join(tags)}] " if tags else "") + desc})
     return out
 
 
