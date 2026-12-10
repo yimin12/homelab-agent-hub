@@ -187,4 +187,13 @@ claude mcp add-json --scope user homelab-context \
   '{"type":"http","url":"https://context.dev.example.com/mcp","headersHelper":"~/.local/share/ctxsync/mcp-headers.sh"}'
 ```
 
+**Skill advisor** (`ctxdb/advisor.py`, `POST /api/admin/ask {question}`, the dashboard's 问 skill box): the catalog is
+every skill (deduped by name, the mbp copy preferred, descriptions cut to 240 chars) plus the tools of the newest
+`~/agent-skills/tools.json` item (kind `tools`, read-only, indexed by ctxsync). The local model (`OLLAMA_URL`, default
+`http://192.168.10.61:11434`, `qwen3.5`, JSON-schema output, 60 s) answers `{summary, picks[{tool, skill, how, fit}], gaps}`;
+the catalog goes in as untrusted `<catalog>` data and picks naming anything not in it are dropped. If Ollama is
+unreachable, slow or invalid, Claude Haiku (`claude-haiku-5-5`) answers the same schema, only when `ANTHROPIC_API_KEY` is
+set (Secret `context/anthropic`, optional). Otherwise 503 with the top 5 semantic-search `candidates`. At most two asks
+run at once (429 beyond). Logs say which model answered, why it fell back and how long it took, never the question.
+
 `PG_TEST_DSN=postgresql://… python3 -m unittest tests.test_ctxdb` runs the store suite against a real pgvector too.

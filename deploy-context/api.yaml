@@ -22,6 +22,11 @@ spec:
           ports: [{containerPort: 8080}]
           env:
             - {name: CTX_EMBED_THREADS, value: "2"}
+            # Skill advisor (POST /api/admin/ask): the local model first, Claude Haiku only as the fallback and
+            # only when Secret context/anthropic exists (optional; the NetworkPolicy allowing both is in homelab).
+            - {name: OLLAMA_URL, value: "http://192.168.10.61:11434"}
+            - name: ANTHROPIC_API_KEY
+              valueFrom: {secretKeyRef: {name: anthropic, key: ANTHROPIC_API_KEY, optional: true}}
           envFrom:
             - secretRef: {name: internal}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
