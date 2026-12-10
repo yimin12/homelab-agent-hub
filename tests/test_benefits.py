@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
@@ -52,7 +53,7 @@ class Build(unittest.TestCase):
         self.assertEqual(blocks[0]["type"], "header")
         buttons = [b["accessory"] for b in blocks if b.get("accessory")]
         values = [x["value"] for x in buttons]
-        self.assertEqual(values[:2], ["credit:b2", "credit:b1"])  # grouped by card name
+        self.assertEqual(values[:2], ["credit:b2|2026-12-07", "credit:b1|2026-12-07"])  # grouped by card name
         self.assertEqual(values[2:4], ["account_offer:a-2", "merchant_offer:dc-1"])  # soonest first, no date last
         self.assertEqual(len([v for v in values if v.startswith("added:")]), benefits.MAX_NEW)
         self.assertEqual(values[4], "added:n12")  # the new offer closest to its end comes first
@@ -122,8 +123,8 @@ class FakeFB:
             raise benefits.FBError("down")
         return self.data
 
-    def act(self, kind, item_id):
-        self.acts.append((kind, item_id))
+    def act(self, kind, item_id, on=None):
+        self.acts.append((kind, item_id, on))
         return self.result
 
 
@@ -131,7 +132,7 @@ def store():
     return Store(os.path.join(tempfile.mkdtemp(), "s.db"))
 
 
-def press(value="credit:b1", user="U1", blocks=None):
+def press(value="credit:b1|2026-12-07", user="U1", blocks=None):
     blocks = blocks if blocks is not None else benefits.build(DATA)[0]
     bid = next(b["block_id"] for b in blocks if b.get("accessory", {}).get("value") == value)
     return {"type": "block_actions", "user": {"id": user}, "channel": {"id": "C9"}, "message": {"ts": "5.5", "blocks": blocks},
@@ -166,7 +167,7 @@ class Reminders(unittest.TestCase):
         fb = FakeFB()
         r, sl = self.make(fb)
         line = r.interactive(press())
-        self.assertEqual(fb.acts, [("credit", "b1")])
+        self.assertEqual(fb.acts, [("credit", "b1", "2026-12-07")])
         self.assertIn("✅", line)
         method, payload = sl.calls[-1]
         self.assertEqual((method, payload["channel"], payload["ts"]), ("chat.update", "C9", "5.5"))
@@ -174,8 +175,25 @@ class Reminders(unittest.TestCase):
         self.assertEqual(len(done), 1)
         self.assertNotIn("accessory", done[0])
         # A second press on another line keeps the first result (stale payload blocks are not reused).
-        r.interactive(press("credit:b2"))
+        r.interactive(press("credit:b2|2026-12-07"))
         self.assertEqual(sum("✅" in (b.get("text") or {}).get("text", "") for b in sl.calls[-1][1]["blocks"]), 2)
+
+    def test_credit_button_sends_reminder_date_and_legacy_button_still_works(self):
+        client = benefits.Client("http://unused", "test")
+        r, _ = self.make(client)
+        with patch.object(client, "_call", return_value=(200, {"ok": True})) as call:
+            current = benefits.build(DATA)[0]
+            value = next(b["accessory"]["value"] for b in current
+                         if b.get("accessory", {}).get("value", "").startswith("credit:")
+                         and "Demo Comet Rides Cash" in b["text"]["text"])
+            r.interactive(press(value, blocks=current))
+            call.assert_called_once_with("POST", "/service/v1/benefit-reminders/used",
+                                         {"kind": "credit", "id": "b1", "on": "2026-12-07"})
+            call.reset_mock()
+            legacy = benefits.build(dict(DATA, as_of=None))[0]
+            r.interactive(press("credit:b1", blocks=legacy))
+            call.assert_called_once_with("POST", "/service/v1/benefit-reminders/used",
+                                         {"kind": "credit", "id": "b1"})
 
     def test_only_allowed_users_and_nobody_when_unset(self):
         fb = FakeFB()
