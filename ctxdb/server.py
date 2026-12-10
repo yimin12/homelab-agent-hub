@@ -25,7 +25,7 @@ import time
 import traceback
 import urllib.parse
 
-from . import mcp, model
+from . import advisor, mcp, model
 from .store import MemStore, OpError, PgStore
 
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
@@ -216,6 +216,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                          kind=q.get("kind"), host=q.get("host"))})
         if method == "GET" and sub == "stats":
             return self.send(200, {"hosts": STORE.stats()})
+        if method == "POST" and sub == "ask":
+            return self.ask(self.body())
         m = re.fullmatch(r"items/(\d+)/ops", sub)
         if method == "POST" and m:
             b = self.body()
@@ -230,6 +232,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(409, {"error": "this edit is no longer waiting (already done or cancelled)"})
             return self.send(200, {"ok": True})
         return self.send(404, {"error": "not found"})
+
+    def ask(self, b):
+        """Skill advisor (ctxdb/advisor.py): which tool and skill fit a need. 503 with candidates when no model
+        answered, 429 when two asks are already running."""
+        question = b.get("question") if isinstance(b, dict) else None
+        if not isinstance(question, str) or not 1 <= len(question.strip()) <= advisor.QUESTION_MAX:
+            raise ValueError(f"question must be 1-{advisor.QUESTION_MAX} characters")
+        if not advisor.SLOTS.acquire(timeout=5):
+            return self.send(429, {"error": "two questions are already being answered; try again shortly"})
+        try:
+            return self.send(200, advisor.ask(STORE, question.strip(), str(b.get("actor", ""))[:80]))
+        except advisor.AskUnavailable as exc:
+            return self.send(503, {"error": "no model answered: " + exc.reason, "candidates": exc.candidates})
+        finally:
+            advisor.SLOTS.release()
 
     # -- MCP -------------------------------------------------------------------------------------------------
     def mcp(self, method):

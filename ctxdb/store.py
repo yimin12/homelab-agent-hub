@@ -35,7 +35,8 @@ def _check_op(it, action, content, base_sha):
     if it is None:
         raise OpError("no such item")
     if it["readonly"]:
-        raise OpError("read-only: change it in its plugin" if model.read_only(it["path"])
+        raise OpError("read-only: change it in ~/agent-skills" if it.get("kind") == "tools"
+                      else "read-only: change it in its plugin" if model.read_only(it["path"])
                       else "read-only: change it through git")
     if it["status"] != "ok" and action == "update":
         raise OpError("this file is blocked (looks like it holds a credential); edit it on the host")

@@ -50,7 +50,7 @@ def _visible(caller, host_arg):
     return sorted(caller.hosts)
 
 PROTOCOL = "2025-06-18"
-KIND_ENUM = ["instructions", "memory_index", "memory", "skill", "agent", "prompt"]
+KIND_ENUM = ["instructions", "memory_index", "memory", "skill", "agent", "prompt", "tools"]
 
 TOOLS = [
     {

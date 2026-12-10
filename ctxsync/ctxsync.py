@@ -125,7 +125,7 @@ def candidates(project_roots):
             # ~/.claude path (see `real` below).
             "~/.agents/skills/*/SKILL.md", "~/.agents/skills/*/*/SKILL.md",
             "~/.codex/skills/*/SKILL.md", "~/.codex/skills/*/*/SKILL.md",
-            "~/.claude/projects/*/memory/*.md"] + plugin_skill_globs()
+            "~/.claude/projects/*/memory/*.md", "~/agent-skills/tools.json"] + plugin_skill_globs()
     for root in project_roots:
         root = root.rstrip("/")
         pats += [f"{root}/*/CLAUDE.md", f"{root}/*/AGENTS.md", f"{root}/*/.claude/agents/*.md"]
