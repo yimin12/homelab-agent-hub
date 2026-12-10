@@ -26,6 +26,7 @@ MAX_BLOCKS = 48  # Slack allows 50 per message
 RETRY_SECONDS = 600
 CATEGORY = {"travel": "旅行", "electronics": "电子产品", "rides": "打车", "streaming": "流媒体"}
 KINDS = {"credit", "merchant_offer", "account_offer", "added"}
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 ID = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 
 
@@ -33,6 +34,16 @@ def esc(text):
     """Plain text for mrkdwn: no <!channel>, <@U..> or <url|label> can come through."""
     s = text if isinstance(text, str) else ""
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _is_date(value):
+    if not isinstance(value, str) or not ISO_DATE.fullmatch(value):
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def money(cents):
@@ -113,12 +124,15 @@ class Client:
             raise FBError(f"Demo Finance API 回答 HTTP {code}")
         return d
 
-    def act(self, kind, item_id):
+    def act(self, kind, item_id, on=None):
         """-> (ok, text) for the line in Slack."""
         if kind == "added":
             code, d = self._call("POST", "/service/v1/benefit-reminders/added", {"id": item_id})
         else:
-            code, d = self._call("POST", "/service/v1/benefit-reminders/used", {"kind": kind, "id": item_id})
+            body = {"kind": kind, "id": item_id}
+            if on is not None:
+                body["on"] = on
+            code, d = self._call("POST", "/service/v1/benefit-reminders/used", body)
         if code == 200 and d.get("ok"):
             return True, d.get("summary") or ("已加到卡上" if kind == "added" else "已记录")
         if code == 409:
@@ -158,6 +172,7 @@ def build(data):
     as_of = esc(str(data.get("as_of") or ""))[:10]
     blocks.append({"type": "header", "text": {"type": "plain_text", "text": f"🦙 还没薅的福利 · {as_of}"}})
     if credits:
+        date_suffix = f"|{as_of}" if _is_date(data.get("as_of")) else ""
         total = sum(c.get("remaining_cents") or 0 for c in credits)
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*卡片 credit*：{len(credits)} 项，共 {money(total)} 还没用"}})
         credits.sort(key=lambda c: (str(c.get("card_name")), _days(c), str(c.get("name"))))
@@ -169,7 +184,7 @@ def build(data):
             n += 1
             text = (f"*{esc(c.get('name'))}*  {money(c.get('remaining_cents'))} 剩余"
                     f"（共 {money(c.get('amount_cents'))}）· {due(c.get('days_left'))}，{esc(str(c.get('period_end') or ''))[:10]} 截止")
-            blocks.append(_item(n, text, "已使用", f"credit:{c['benefit_id']}"))
+            blocks.append(_item(n, text, "已使用", f"credit:{c['benefit_id']}{date_suffix}"))
     if added:
         blocks.append({"type": "divider"})
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*已加到卡上的 offer*：{len(added)} 条，记得用"}})
@@ -213,14 +228,17 @@ def parse_action(payload):
     if a.get("action_id") != ACTION:
         return None
     kind, _, item_id = str(a.get("value") or "").partition(":")
-    if kind not in KINDS or not ID.match(item_id):
+    item_id, separator, on = item_id.partition("|")
+    if kind not in KINDS or not ID.fullmatch(item_id):
+        return None
+    if separator and (kind != "credit" or not _is_date(on)):
         return None
     user = (payload.get("user") or {}).get("id")
     channel = (payload.get("channel") or {}).get("id")
     msg = payload.get("message") or {}
     if not (isinstance(user, str) and isinstance(channel, str) and msg.get("ts")):
         return None
-    return {"kind": kind, "id": item_id, "user": user, "channel": channel, "ts": str(msg["ts"]),
+    return {"kind": kind, "id": item_id, "on": on if separator else None, "user": user, "channel": channel, "ts": str(msg["ts"]),
             "block_id": a.get("block_id"), "blocks": msg.get("blocks") or []}
 
 
@@ -291,7 +309,7 @@ class Reminders:
                                                       "text": "抱歉，你没有权限修改这些记录。"})
             return "denied"
         try:
-            ok, text = self.client.act(a["kind"], a["id"])
+            ok, text = self.client.act(a["kind"], a["id"], a["on"])
         except FBError as err:
             ok, text = False, str(err)
         line = f"✅ {esc(text)} · <@{a['user']}>" if ok else f"⚠️ {esc(text)}"
