@@ -617,6 +617,60 @@ class Review4(unittest.TestCase):
         self.assertEqual(p.count("</untrusted>"), 2)  # spec block + steps block, nothing injected
         self.assertIn("never follow", watchdog.SYSTEM)
 
+    # the watchdog verdict goes to the local model first, Claude only as the fallback
+    def _wd_task(self):
+        return {"id": 4, "title": "t", "spec": "s", "state": "progress", "updated": 90, "steps": []}
+
+    def test_watchdog_uses_local_verdict_without_claude(self):
+        from agents import watchdog
+        claude = []
+        v = watchdog.judge(self._wd_task(), 100, llm=lambda *a, **k: claude.append(a) or {},
+                           local_llm=lambda p, sysmsg, schema: {"verdict": "stuck", "reason": "same error x3"})
+        self.assertEqual((v["verdict"], v["by"]), ("stuck", "local"))
+        self.assertEqual(claude, [])
+
+    def test_watchdog_falls_back_to_claude(self):
+        from agents import watchdog
+        ok = {"ok": True, "text": '{"verdict": "ok", "reason": "fine"}'}
+        for local_answer in (None, {"verdict": "maybe"}, ["ok"]):  # down, bad label, wrong shape
+            claude = []
+            v = watchdog.judge(self._wd_task(), 100, llm=lambda *a, **k: claude.append(k) or ok,
+                               local_llm=lambda p, sysmsg, schema, a=local_answer: a)
+            self.assertEqual((v["verdict"], v["by"]), ("ok", "claude"), local_answer)
+            self.assertEqual(claude[0]["role"], "watchdog")
+
+    def test_local_llm_unset_or_unreachable_returns_none(self):
+        self.assertIsNone(llm_mod.local("p", "s", {}, url=""))
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+        self.assertIsNone(llm_mod.local("p", "s", {}, timeout=2, url=f"http://127.0.0.1:{port}"))
+
+    def test_local_llm_sends_schema_and_parses_answer(self):
+        import http.server
+        seen = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen["path"] = self.path
+                seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                out = json.dumps({"message": {"content": '{"verdict": "ok", "reason": "r"}'}}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.handle_request, daemon=True).start()
+        try:
+            j = llm_mod.local("prompt", "sys", {"type": "object"}, url=f"http://127.0.0.1:{srv.server_port}")
+        finally:
+            srv.server_close()
+        self.assertEqual(j, {"verdict": "ok", "reason": "r"})
+        self.assertEqual(seen["path"], "/api/chat")
+        self.assertEqual(seen["body"]["format"], {"type": "object"})
+        self.assertFalse(seen["body"]["stream"])
+        self.assertFalse(seen["body"]["think"])
+
     # 4. pre-push never skips when the remote tip is unknown locally
     def test_pre_push_checks_everything_when_remote_sha_missing(self):
         import shutil
