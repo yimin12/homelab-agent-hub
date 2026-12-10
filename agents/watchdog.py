@@ -8,7 +8,7 @@ import sys
 import time
 import urllib.request
 
-from .llm import FatalLLMError, call, extract_json
+from .llm import FatalLLMError, call, extract_json, local
 from .safety import untrusted
 
 HUB = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
@@ -38,12 +38,29 @@ def prompt(task, now):
             'Return JSON: {"verdict": "ok|stuck|drift|error", "reason": "<=25 words"}')
 
 
-def judge(task, now, llm=call):
-    r = llm(prompt(task, now), role="watchdog", system=SYSTEM)
+VERDICTS = ("ok", "stuck", "drift", "error")
+# The verdict is a fixed-label classification, so it goes to the local model first (user rule
+# 2026-12-09: simple requests run locally); Claude haiku is the fallback.
+VERDICT_SCHEMA = {"type": "object", "required": ["verdict", "reason"], "properties": {
+    "verdict": {"type": "string", "enum": list(VERDICTS)}, "reason": {"type": "string"}}}
+
+
+def _valid(j):
+    return isinstance(j, dict) and j.get("verdict") in VERDICTS
+
+
+def judge(task, now, llm=call, local_llm=local):
+    p = prompt(task, now)
+    j = local_llm(p, SYSTEM, VERDICT_SCHEMA)
+    if _valid(j):
+        return {"verdict": j["verdict"], "reason": str(j.get("reason") or "")[:300], "by": "local"}
+    if j is not None:
+        print("watchdog: local verdict unusable, falling back to Claude", file=sys.stderr)
+    r = llm(p, role="watchdog", system=SYSTEM)
     j = extract_json(r["text"]) if r["ok"] else None
-    if not isinstance(j, dict) or j.get("verdict") not in ("ok", "stuck", "drift", "error"):
-        return {"verdict": "unknown", "reason": r.get("err") or "unparsed"}
-    return j
+    if not _valid(j):
+        return {"verdict": "unknown", "reason": r.get("err") or "unparsed", "by": "claude"}
+    return {**j, "by": "claude"}
 
 
 def main():
@@ -55,7 +72,7 @@ def main():
         except FatalLLMError as err:
             print("watchdog: model access failed:", str(err)[:120], file=sys.stderr)
             return 1
-        print(f"task {t['id']}: {v['verdict']} — {v.get('reason', '')}")
+        print(f"task {t['id']}: {v['verdict']} ({v.get('by')}) — {v.get('reason', '')}")
         if v["verdict"] in ("stuck", "drift", "error"):
             hub("POST", "/api/internal/escalations", {"task_id": t["id"], "verdict": v["verdict"], "reason": v.get("reason", "")})
             flagged += 1

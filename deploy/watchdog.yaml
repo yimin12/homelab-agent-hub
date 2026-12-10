@@ -26,6 +26,8 @@ spec:
               command: [python3, -m, agents.watchdog]
               env:
                 - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
+                # Local model first for the verdict (Ollama on ubuntu-5090, homelab develop.md §25); haiku if it is down.
+                - {name: OLLAMA_URL, value: "http://192.168.10.61:11434"}
                 - {name: CLAUDE_CODE_OAUTH_TOKEN, valueFrom: {secretKeyRef: {name: claude, key: CLAUDE_CODE_OAUTH_TOKEN}}}
                 - {name: WATCHDOG_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: WATCHDOG_TOKEN}}}
               securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

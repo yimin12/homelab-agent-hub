@@ -1,12 +1,19 @@
 """Model calls through the Claude Code CLI (`claude -p`). Auth comes from CLAUDE_CODE_OAUTH_TOKEN (the
-user's subscription token, Secret agents/claude). CLAUDE_BIN can point at a stub for tests."""
+user's subscription token, Secret agents/claude). CLAUDE_BIN can point at a stub for tests.
+
+Simple fixed-label calls can go to the local model first (`local`): Ollama on ubuntu-5090, set by
+OLLAMA_URL. The caller falls back to `call` when it returns None (unset, unreachable, bad output)."""
 import json
 import os
 import subprocess
+import sys
 import time
+import urllib.request
 
 MODELS = {"router": "haiku", "watchdog": "haiku", "worker": "sonnet"}
 BIN = os.environ.get("CLAUDE_BIN", "claude")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "").rstrip("/")
+LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen3.5")
 
 
 class FatalLLMError(RuntimeError):
@@ -88,3 +95,25 @@ def extract_json(text):
             except ValueError:
                 continue
     return None
+
+
+def local(prompt, system, schema, timeout=90, url=None):
+    """One call to the local model with a JSON-schema `format`. Returns the parsed JSON, or None when no
+    local model is configured, it is unreachable (the desktop may be off) or its answer is not JSON.
+    The caller validates the fields and falls back to `call` on None."""
+    url = (url if url is not None else OLLAMA_URL).rstrip("/")
+    if not url:
+        return None
+    body = {"model": LOCAL_MODEL, "stream": False, "think": False, "format": schema,
+            "options": {"temperature": 0},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    req = urllib.request.Request(url + "/api/chat", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.load(r)
+        return json.loads(d["message"]["content"])
+    except (OSError, ValueError, KeyError, TypeError) as e:  # URLError/timeout are OSError
+        print(f"local model unavailable, falling back to Claude: {type(e).__name__}: {str(e)[:120]}",
+              file=sys.stderr)
+        return None
