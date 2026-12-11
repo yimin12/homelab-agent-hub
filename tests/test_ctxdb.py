@@ -219,6 +219,28 @@ class StoreSuite:
             s.create_op(iid, "update", SKILL + "x", it["sha"])
         self.assertFalse(s.get_item(s.upsert("mbp", "~/.codex/skills/a/SKILL.md", SKILL))["readonly"])
 
+    def test_skills_in_agent_skills_are_read_only(self):
+        """Linked into the agent-skills checkout or its vendor cache: the nodes' pulls reset edits (2026-12-11)."""
+        s = self.s
+        p = "~/.claude/skills/autosearch/SKILL.md"
+        iid = s.upsert("mbp", p, SKILL, real="~/agent-skills/skills/autosearch/SKILL.md")
+        it = s.get_item(iid)
+        self.assertTrue(it["readonly"])
+        with self.assertRaisesRegex(OpError, "agent-skills"):
+            s.create_op(iid, "update", SKILL + "x", it["sha"])
+        with self.assertRaisesRegex(OpError, "agent-skills"):
+            s.create_op(iid, "delete", None, it["sha"])
+        # the flag follows the link without a re-upload, both ways
+        self.assertEqual(s.manifest("mbp", [{"path": p, "sha": model.sha(SKILL), "real": "~/.agents/skills/autosearch/SKILL.md"}]), [])
+        self.assertFalse(s.get_item(iid)["readonly"])
+        self.assertEqual(s.manifest("mbp", [{"path": p, "sha": model.sha(SKILL),
+                                             "real": "~/.cache/agent-skills/vendor/grilling@1/SKILL.md"}]), [])
+        self.assertTrue(s.get_item(iid)["readonly"])
+        for path, real, want in [("~/.claude/skills/a/SKILL.md", None, False), ("~/agent-skills/skills/a/SKILL.md", None, True),
+                                 ("~/.claude/skills/a/SKILL.md", "~/agent-skills-old/a/SKILL.md", False),
+                                 ("~/.claude/skills/a/SKILL.md", "~/project/agent-skills/a/SKILL.md", False)]:
+            self.assertEqual(model.read_only(path, real), want, (path, real))
+
     def test_everything_is_json(self):
         s = self.s
         iid = s.upsert("mbp", "~/.claude/skills/grill-me/SKILL.md", SKILL)
@@ -467,6 +489,19 @@ class Daemon(unittest.TestCase):
 
     def item(self, path):
         return next(i for i in self.store.list_items() if i["path"] == path)
+
+    def test_ops_on_agent_skills_files_fail_on_the_host(self):
+        """A queued op reaching a file whose link leads into ~/agent-skills is refused by ctxsync as well."""
+        self.w("~/agent-skills/skills/as/SKILL.md", SKILL)
+        os.symlink(os.path.join(self.home, "agent-skills/skills/as"), os.path.join(self.home, ".claude/skills/as"))
+        ctxsync.once(self.c, [])
+        f = {"~/.claude/skills/as/SKILL.md": {"sha": model.sha(SKILL)}}
+        state, msg = ctxsync.apply_op({"id": 1, "path": "~/.claude/skills/as/SKILL.md", "action": "update",
+                                       "content": SKILL + "x", "base_sha": model.sha(SKILL)}, f)
+        self.assertEqual(state, "failed")
+        self.assertIn("agent-skills", msg)
+        self.assertEqual(self.r("~/agent-skills/skills/as/SKILL.md"), SKILL)
+        self.assertTrue(self.item("~/.claude/skills/as/SKILL.md")["readonly"])
 
     def test_end_to_end(self):
         r = ctxsync.once(self.c, [])

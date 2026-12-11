@@ -36,6 +36,9 @@ def _check_op(it, action, content, base_sha):
         raise OpError("no such item")
     if it["readonly"]:
         raise OpError("read-only: change it in ~/agent-skills" if it.get("kind") == "tools"
+                      else "read-only: managed by the agent-skills repo; change it in ~/agent-skills on the laptop, "
+                           "commit and push (the nodes reset edits made elsewhere)"
+                      if model.repo_managed(it.get("real_path")) or model.repo_managed(it["path"])
                       else "read-only: change it in its plugin" if model.read_only(it["path"])
                       else "read-only: change it through git")
     if it["status"] != "ok" and action == "update":
@@ -74,7 +77,8 @@ class MemStore:
                 elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                     need.append(e["path"])
                 else:  # metadata that can change without the content: no re-embed needed
-                    it.update(scope=model.scope_of(e["path"]), real_path=e.get("real"))
+                    it.update(scope=model.scope_of(e["path"]), real_path=e.get("real"),
+                              readonly=host in READONLY_HOSTS or model.read_only(e["path"], e.get("real")))
             for iid, it in list(self.items.items()):
                 if it["host"] == host and it["path"] not in seen:
                     self.items.pop(iid)
@@ -96,7 +100,8 @@ class MemStore:
         if content is None:
             d.update(tokens=0, resident_tokens=0, description="(not indexed: looks like it holds a credential)")
         it.update(d, sha=e.get("sha"), bytes=e.get("bytes"), mtime=e.get("mtime"), status=status, real_path=e.get("real"),
-                  readonly=readonly or host in READONLY_HOSTS or model.read_only(path), content=content, indexed_at=time.time())
+                  readonly=readonly or host in READONLY_HOSTS or model.read_only(path, e.get("real")), content=content,
+                  indexed_at=time.time())
         if content:
             parts = model.chunks(content)
             heads = [f"{d['name']} — {d['description']}\n{p}" for p in parts] or [d["name"]]
@@ -265,7 +270,8 @@ class PgStore:
 
     def manifest(self, host, entries):
         paths = [e["path"] for e in entries]
-        cur = {r["path"]: r for r in self._q("SELECT path, sha, status, scope, real_path FROM items WHERE host = %s", (host,))}
+        cur = {r["path"]: r for r in self._q("SELECT path, sha, status, scope, real_path, readonly FROM items WHERE host = %s",
+                                             (host,))}
         need = []
         for e in entries:
             it = cur.get(e["path"])
@@ -275,9 +281,10 @@ class PgStore:
             elif it is None or it["sha"] != e["sha"] or it["status"] != "ok":
                 need.append(e["path"])
             # metadata that can change without the content (the scope rule, where a link points): no re-embed
-            if it and (it["scope"], it["real_path"]) != (model.scope_of(e["path"]), e.get("real")):
-                self._q("UPDATE items SET scope = %s, real_path = %s WHERE host = %s AND path = %s",
-                        (model.scope_of(e["path"]), e.get("real"), host, e["path"]))
+            ro = host in READONLY_HOSTS or model.read_only(e["path"], e.get("real"))  # follows where the link points
+            if it and (it["scope"], it["real_path"], it["readonly"]) != (model.scope_of(e["path"]), e.get("real"), ro):
+                self._q("UPDATE items SET scope = %s, real_path = %s, readonly = %s WHERE host = %s AND path = %s",
+                        (model.scope_of(e["path"]), e.get("real"), ro, host, e["path"]))
         self._q("DELETE FROM items WHERE host = %s AND NOT (path = ANY(%s))", (host, paths))
         return need
 
@@ -301,7 +308,8 @@ class PgStore:
                 "resident_tokens=EXCLUDED.resident_tokens, status=EXCLUDED.status, readonly=EXCLUDED.readonly, "
                 "content=EXCLUDED.content, mtime=EXCLUDED.mtime, real_path=EXCLUDED.real_path, indexed_at=now() RETURNING id",
                 (host, path, d["kind"], d["name"], d["description"], d["scope"], e.get("sha"), e.get("bytes"), d["tokens"],
-                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS or model.read_only(path), content, e.get("mtime"),
+                 d["resident_tokens"], status, readonly or host in READONLY_HOSTS or model.read_only(path, e.get("real")),
+                 content, e.get("mtime"),
                  e.get("real"))).fetchone()
             iid = row["id"]
             c.execute("DELETE FROM chunks WHERE item_id = %s", (iid,))
@@ -370,7 +378,7 @@ class PgStore:
         return o
 
     def create_op(self, iid, action, content=None, base_sha=None, actor=""):
-        it = self._q("SELECT id, host, path, kind, sha, status, readonly FROM items WHERE id = %s", (iid,), one=True)
+        it = self._q("SELECT id, host, path, real_path, kind, sha, status, readonly FROM items WHERE id = %s", (iid,), one=True)
         _check_op(it, action, content, base_sha)
         try:
             o = self._q("INSERT INTO ops (item_id, host, path, kind, action, content, base_sha, actor) VALUES "
