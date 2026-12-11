@@ -31,6 +31,9 @@ APPROVAL_TTL = 24 * 3600
 REJECT_QUIET = 24 * 3600  # a rejected action is not asked about again for this long (user, 2026-12-11)
 MUTE = 24 * 3600
 CLEAN_RUNS = 2
+# Routine cleanup (user, 2026-12-11): the first live run opened 10 Slack threads for stale failed Jobs. These
+# stay on the dashboard; Slack hears about them only when the cleanup fails or a person is needed.
+QUIET_CHECKS = {"stale_jobs"}
 LEASE = 900  # a doctor check run holds the hub for at most its Job deadline
 RECENT = 7 * 86400
 UNKNOWN_AFTER = 600  # a dispatched approval without /done for this long: its result is unknown
@@ -196,7 +199,8 @@ class Doctor:
                                  (now, now, n, inc["id"]))
                     self.store.x("UPDATE doctor_approvals SET status='obsolete' WHERE incident_id=? AND status IN ('pending','approved')",
                                  (inc["id"],))
-                    self.say(inc["id"], f"✅ 已恢复：连续 {n} 次巡检都正常。{esc(inc['summary'])}")
+                    if inc["check_name"] not in QUIET_CHECKS:
+                        self.say(inc["id"], f"✅ 已恢复：连续 {n} 次巡检都正常。{esc(inc['summary'])}")
                 else:
                     self.store.x("UPDATE doctor_incidents SET clean_runs=? WHERE id=?", (n, inc["id"]))
             self.store.set_cfg("doctor_last_run", {**run, "received": now,
@@ -266,13 +270,22 @@ class Doctor:
         inc = self.incident(iid)
         if muted:
             return iid
+        quiet = inc["check_name"] in QUIET_CHECKS
+        loud = (not quiet or inc["status"] in ("needs_human", "awaiting_approval") or plan.get("fix_failed")
+                or any(not d.get("ok") for d in done))
         if kind in ("open", "reopen"):
-            self.say(iid, self._open_text(inc, plan, done, kind == "reopen"))
+            if loud:
+                self.say(iid, self._open_text(inc, plan, done, kind == "reopen"))
         else:
+            # A quiet incident that turns loud has no thread yet: its first message carries the context.
+            first = self._open_text(inc, plan, [], False) + "\n" if quiet and not self.store.one(
+                "SELECT id FROM doctor_msgs WHERE incident_id=?", (iid,)) else ""
             for d in done:
-                self.say(iid, self._action_text(d))
+                if not quiet or not d.get("ok"):
+                    self.say(iid, first + self._action_text(d))
+                    first = ""
             if plan.get("fix_failed"):
-                self.say(iid, "⚠️ 自动修复之后问题还在，交给人处理。" + self._diag_text(inc, plan) + self._steps_text(inc))
+                self.say(iid, first + "⚠️ 自动修复之后问题还在，交给人处理。" + self._diag_text(inc, plan) + self._steps_text(inc))
         self._ask(iid, plan.get("proposals") or [], now, plan.get("keys"))
         return iid
 
