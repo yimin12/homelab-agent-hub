@@ -212,13 +212,16 @@ class Checks(Base):
         ]
         out = checks.check_pods(ctx(self.api))
         got = {(f["target"]["name"], f["summary"].split(" ")[1]) for f in out}
+        # one finding per controller: Deployment api has an image-pull pod and a Pending one
         self.assertEqual(got, {("web-7f9-a", "CrashLoopBackOff（Deployment/web，共"), ("api-55-a", "ImagePullBackOff（Deployment/api，共"),
-                               ("pend", "Unschedulable（Deployment/api，共") if False else ("pend", "Pending（Deployment/api，共"),
                                ("slow", "NotReady（DaemonSet/agent，共"), ("cfg", "CreateContainerConfigError（无控制器，共")})
-        fixes = {f["target"]["name"]: f["fix"] for f in out}
+        fixes = {f["target"]["name"]: f for f in out}
+        self.assertIn("共 2 个 pod", fixes["api-55-a"]["summary"])
+        self.assertEqual(fixes["api-55-a"]["evidence"]["problems"], ["image", "pending"])
+        fixes = {k: f["fix"] for k, f in fixes.items()}
         self.assertEqual(fixes["web-7f9-a"], [{"type": "restart_pod", "args": {"ns": "apps", "pod": "web-7f9-a"}}])
         self.assertEqual(fixes["slow"][0]["type"], "restart_pod")
-        self.assertEqual((fixes["api-55-a"], fixes["cfg"], fixes["pend"]), ([], [], []))  # restarting does not fix these
+        self.assertEqual((fixes["api-55-a"], fixes["cfg"]), ([], []))  # restarting does not fix these
 
     def test_pod_fp_is_stable_when_the_pod_is_replaced(self):
         self.o["replicasets"] = [rs("apps", "web-7f9", "web")]
@@ -300,7 +303,7 @@ class Checks(Base):
         alerts = [{"labels": {"alertname": "Watchdog", "severity": "none"}},
                   {"labels": {"alertname": "InfoInhibitor", "severity": "warning"}},
                   {"labels": {"alertname": "KubePodCrashLooping", "severity": "warning", "namespace": "apps"}},
-                  {"labels": {"alertname": "KubeJobFailed", "severity": "warning"}},
+                  {"labels": {"alertname": "KubeJobFailed", "severity": "warning", "namespace": "agents", "job_name": "backup-1"}},
                   {"labels": {"alertname": "TargetDown", "severity": "warning", "namespace": "mon"}, "fingerprint": "abc",
                    "annotations": {"summary": "10% of targets are down"}},
                   {"labels": {"alertname": "KubeMemoryOvercommit", "severity": "warning"}, "fingerprint": "def"},
@@ -323,6 +326,7 @@ class Checks(Base):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             self.o["nodes"] = [node("ubuntu-5090", ready=False, ephemeral=True)]
+            self.o["jobs"] = [job("agents", "backup-1", "backup", "failed", NOW - 600)]  # a CronJob's: the cronjobs check has it
             c = ctx(self.api, cfg={**CFG, "alertmanager_url": f"http://127.0.0.1:{srv.server_port}"})
             out = checks.check_alerts(c)
         finally:
@@ -412,13 +416,13 @@ class Playbook(Base):
         self.assertEqual(self.api.writes, [])
 
     def test_6h_per_target_and_3_per_run(self):
-        self.o["pods"] = [crash_pod("apps", f"p{i}", ("ReplicaSet", "web-1")) for i in range(5)]
+        self.o["pods"] = [crash_pod("apps", f"p{i}", ("ReplicaSet", f"web{i}-1")) for i in range(5)]
         st = {}
         p = self.pb(state=st)
         res = [p.run(self.a("restart_pod", ns="apps", pod=f"p{i}")) for i in range(5)]
         self.assertEqual([r["ok"] for r in res], [True, True, True, False, False])
         self.assertIn("3 个动作", res[3]["result"])
-        self.o["pods"] = [crash_pod("apps", "p0", ("ReplicaSet", "web-1"))]  # back again an hour later
+        self.o["pods"] = [crash_pod("apps", "p0", ("ReplicaSet", "web0-1"))]  # back again an hour later
         p2 = self.pb(state=st, now=NOW + 3600)
         p2.prune()
         self.assertIn("6 小时", p2.run(self.a("restart_pod", ns="apps", pod="p0"))["result"])
@@ -774,7 +778,8 @@ class HubSide(unittest.TestCase):
     def report(self, findings, now=NOW):
         st = self.d.state_for_doctor(now)
         self.assertNotIn("busy", st)
-        self.d.report({"run": {"started": now, "mode": "fix"}, "findings": findings, "actions": [], "state": {"x": 1}}, now)
+        self.d.report({"run": {"started": now, "mode": "fix", "checks": {"pods": "ok"}}, "findings": findings, "actions": [],
+                       "state": {"x": 1}}, now)
         self.d.post(now)
 
     def inc(self, fp_="fp1"):
@@ -990,6 +995,567 @@ class HubHttp(unittest.TestCase):
         # any other text in the thread still goes to the Router
         self.assertIsNotNone(self.hub.slack_event("slack:C9:5000.1", "slack:UOWNER", "为什么会这样？", {**meta, "ts": "5000.3"}))
         self.hub.allowed = None
+
+
+# --- review fixes (one class per numbered fix) -------------------------------------------------------------
+
+def alert_server(alerts):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            b = json.dumps(alerts).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class Clock:
+    """A fake clock for the time budget: starts at 0, each call to tick() moves it on."""
+
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+PROBE1 = {  # ~/projects/homelab-doctor/probe1.py: each broke the evidence JSON when the dump was scrubbed
+    "kv-quoted": ({"message": 'helm: password="hunter2" rejected'}, "hunter2"),
+    "colon-quoted": ({"message": 'config error: token: "abc123"'}, "abc123"),
+    "cookie": ({"message": "upstream said cookie: x", "other": "y"}, "cookie: x"),
+    "authz": ({"annotations": {"description": "Authorization: denied for svc"}, "z": 1}, "denied for svc"),
+    "x-token": ({"message": "x-vault-token=abc"}, "=abc"),
+}
+
+
+class Fix1ScrubAndRobustRuns(Base):
+    def test_fix1_probe1_cases_keep_the_evidence_valid_and_secret_free(self):
+        for name, (ev, secret) in PROBE1.items():
+            out = diag.scrub_obj(ev)
+            dumped = json.dumps(out, ensure_ascii=False)
+            self.assertEqual(json.loads(dumped), out, name)
+            self.assertNotIn(secret, dumped, name)
+        self.assertEqual(diag.scrub_obj(PROBE1["cookie"][0])["other"], "y")  # the other leaves stay
+        self.assertEqual(diag.scrub_obj(PROBE1["authz"][0])["z"], 1)
+        # a secret inside escaped quotes (a JSON string inside a log line), and a secret-named key
+        ev = {"log": r'{"msg": "login", "password=\"hunter2\""}', "nested": [{"db_password": "hunter3"}, {"api_key": "k1"}],
+              "n": None, "ok": True}
+        dumped = json.dumps(diag.scrub_obj(ev))
+        for secret in ("hunter2", "hunter3", '"k1"'):
+            self.assertNotIn(secret, dumped)
+        self.assertEqual(diag.scrub_obj(ev)["n"], None)
+        self.assertEqual(diag.scrub(r'x password=\"hunter2\" y'), r'x password=\"[已隐去]\" y')
+
+    def test_fix1_prompt_and_report_scrub_leaves_not_a_dump(self):
+        f = {**Diagnosis.F, "evidence": {"containers": [], "message": 'helm: password="hunter2" rejected', "cookie": "upstream said cookie: x"}}
+        llm = llm_answer({"diagnosis": "x", "confidence": 0.5, "actions": [], "manual_steps": []})
+        diag.diagnose(self.api.client, f, {}, NOW, llm=llm)
+        prompt = llm.calls[0][0]
+        self.assertNotIn("hunter2", prompt)
+        self.assertIn("rejected", prompt)  # the rest of the string survives: the dump was not cut off
+        # a whole run: the scrubbed evidence reaches the hub as valid JSON, the secret does not
+        self.o["pods"] = [crash_pod("apps", "bare", None)]
+        h = FakeHub()
+        orig = checks.pod_evidence
+        checks.pod_evidence = lambda p: {**orig(p), "message": 'token: "abc123" and cookie: c'}
+        try:
+            doctor.run(self.api.client, h, mode="report", cfg=CFG, now=NOW, checks_list=RUN_CHECKS[1:2], llm=llm, image="img")
+        finally:
+            checks.pod_evidence = orig
+        body = json.dumps(h.reports[0])
+        self.assertNotIn("abc123", body)
+        self.assertEqual(h.reports[0]["findings"][0]["evidence"]["containers"][0]["name"], "app")
+
+    def test_fix1_a_failure_after_acting_still_reports_the_state(self):
+        # pods first: web-1-a is restarted (tier 1); then the cronjob in monitoring (no permission) wants a
+        # diagnosis and the model call blows up with an unexpected error
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["pods"] = [crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1"))]
+        self.o["cronjobs"] = [cronjob("monitoring", "report")]
+        self.o["jobs"] = [job("monitoring", "report-1", "report", "failed", NOW - 600)]
+
+        def boom(*a, **k):
+            raise RuntimeError("model client crashed")
+        h = FakeHub()
+        s, f, actions = doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW, checks_list=[RUN_CHECKS[1], RUN_CHECKS[3]],
+                                   llm=boom, image="img")
+        self.assertEqual(len(self.api.writes), 1)  # the restart happened
+        (rep,) = h.reports
+        self.assertIn("model client crashed", rep["run"]["error"])
+        self.assertIn("model client crashed", s["error"])
+        self.assertFalse(rep["run"]["ok"])
+        st = rep["state"]
+        self.assertEqual(st["acted"]["apps/Pod/web-1-a"], int(NOW))
+        self.assertEqual(st["acted"]["apps/Deployment/web"], int(NOW))
+        pod_fp = [x for x in f if x["check"] == "pods"][0]["fp"]
+        self.assertEqual(st["known"][pod_fp]["fixed_at"], int(NOW))
+        self.assertEqual(len(st["llm"]), 1)  # the call was counted before it failed
+        self.assertEqual([x["plan"]["status"] for x in rep["findings"] if x["check"] == "pods"], ["fixing"])
+
+    def test_fix1_main_reports_every_failure_and_exits_non_zero(self):
+        cfgfile = os.path.join(tempfile.mkdtemp(), "doctor.json")
+        with open(cfgfile, "w") as fh:
+            json.dump({**CFG, "probes": {"http": []}}, fh)
+        old = {k: os.environ.get(k) for k in ("DOCTOR_CONFIG", "DOCTOR_TASK", "DOCTOR_MODE")}
+        os.environ.update(DOCTOR_CONFIG=cfgfile, DOCTOR_TASK="check", DOCTOR_MODE="report")
+        sleeps, doctor._sleep = doctor._sleep, lambda s: None
+        try:
+            # the hub refuses the state: nothing ran; the error is still reported (no check counted ok)
+            sent = []
+
+            def no_state(method, path, body=None):
+                if path == "/api/internal/doctor/state":
+                    raise doctor.HubError("hub GET: HTTP 500")
+                sent.append(body)
+                return {"ok": True}
+            self.assertEqual(doctor.main(self.api.client, no_state), 1)
+            self.assertEqual(sent[0]["run"]["checks"], {})
+            self.assertIn("HTTP 500", sent[0]["run"]["error"])
+            self.assertNotIn("state", sent[0])  # the hub keeps the state it has
+            # any other exception too
+            self.assertEqual(doctor.main(self.api.client, lambda *a, **k: 1 / 0), 1)
+            # the report itself cannot be sent: retried, then a non-zero exit
+            tries = []
+
+            def no_report(method, path, body=None):
+                if path == "/api/internal/doctor/state":
+                    return {"state": {}, "incidents": {}}
+                tries.append(body)
+                raise doctor.HubError("hub POST: HTTP 503")
+            self.assertEqual(doctor.main(self.api.client, no_report), 1)
+            self.assertGreaterEqual(len(tries), 3)
+        finally:
+            doctor._sleep = sleeps
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_fix1_a_refused_report_falls_back_to_a_short_one_with_the_state(self):
+        self.o["pods"] = [crash_pod("apps", "bare", None)]
+        got = []
+
+        def hub_(method, path, body=None):
+            if path == "/api/internal/doctor/state":
+                return {"state": {"keep": 1}, "incidents": {}}
+            got.append(body)
+            if body["findings"]:
+                raise doctor.HubError("hub POST: HTTP 413")
+            return {"ok": True}
+        sleeps, doctor._sleep = doctor._sleep, lambda s: None
+        try:
+            doctor.run(self.api.client, hub_, mode="report", cfg=CFG, now=NOW, checks_list=RUN_CHECKS[1:2],
+                       llm=llm_answer({"diagnosis": "x", "confidence": 0.5, "actions": [], "manual_steps": []}), image="img")
+        finally:
+            doctor._sleep = sleeps
+        self.assertEqual(len(got), 3)
+        short = got[-1]
+        self.assertEqual((short["findings"], short["run"]["checks"], short["state"]["keep"]), ([], {}, 1))
+        self.assertIn("413", short["run"]["error"])
+
+    def test_fix1_time_budget(self):
+        self.assertEqual((doctor.LLM_CUTOFF, doctor.REPORT_BY), (900 - 360, 840))
+        self.o["pods"] = [crash_pod("apps", "bare", None)]
+        clock = Clock(1000.0)
+        real = checks.run_all
+
+        def slow_checks(c, lst=None):
+            out = real(c, lst)
+            clock.t += 541  # the checks took 9 minutes: less than 360 s left
+            return out
+        checks.run_all = slow_checks
+        try:
+            h = FakeHub()
+            _, f, _ = doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW, checks_list=RUN_CHECKS[1:2], llm=no_llm,
+                                 clock=clock, image="img")
+        finally:
+            checks.run_all = real
+        self.assertIn("时间用完", f[0]["plan"]["diagnosis_error"])
+        self.assertEqual(len(h.reports), 1)
+        # past STOP_WORK: findings are reported without being handled
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["pods"] = [crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1"))]
+        clock = Clock(0.0)
+        checks.run_all = lambda c, lst=None: (setattr(clock, "t", 800.0), real(c, lst))[1]
+        try:
+            h = FakeHub()
+            _, f, actions = doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW, checks_list=RUN_CHECKS[1:2], llm=no_llm,
+                                       clock=clock, image="img")
+        finally:
+            checks.run_all = real
+        self.assertEqual((actions, self.api.writes), ([], []))
+        self.assertIn("时间用完", h.reports[0]["findings"][0]["plan"]["notes"][0])
+        # the report is retried only until 840 s
+        clock, starts = Clock(0.0), []
+
+        def failing(method, path, body=None):
+            if path == "/api/internal/doctor/state":
+                return {"state": {}, "incidents": {}}
+            starts.append(clock.t)
+            clock.t += 300
+            raise doctor.HubError("down")
+        sleeps, doctor._sleep = doctor._sleep, lambda s: None
+        try:
+            with self.assertRaises(doctor.HubError):
+                doctor.run(self.api.client, failing, mode="report", cfg=CFG, now=NOW, checks_list=[], llm=no_llm, clock=clock, image="img")
+        finally:
+            doctor._sleep = sleeps
+        self.assertTrue(starts and all(t < 840 for t in starts), starts)
+
+
+class Fix2CheckErrors(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        self.d = doctor_hub.Doctor(self.store, None, {"U1"}, "C1", log=lambda *a: None)
+
+    def test_fix2_probe2_alertmanager_down_leaves_its_incidents_alone(self):
+        s, d = self.store, self.d
+        act = {"type": "restart_pod", "args": {"ns": "web", "pod": "app-0"}}
+        f = {"fp": "fpA", "check": "alerts", "severity": "warning", "target": {"ns": "web", "kind": "Alert", "name": "X"},
+             "summary": "x", "evidence": {}, "plan": {"status": "awaiting_approval", "proposals": [act]}}
+        t = 1_000_000
+        d.report({"run": {"checks": {"alerts": "ok"}}, "findings": [f]}, now=t)
+        for i in (1, 2):  # Alertmanager unreachable twice: the check errors, its findings are absent
+            d.report({"run": {"checks": {"alerts": "URLError"}}, "findings": [
+                {"fp": "ce", "check": "check_error", "severity": "warning", "target": {"ns": "", "kind": "Check", "name": "alerts"},
+                 "summary": "err", "plan": {"status": "open"}}]}, now=t + 3600 * i)
+        inc = s.one("SELECT status, resolved, clean_runs FROM doctor_incidents WHERE fp='fpA'")
+        self.assertEqual((inc["status"], inc["resolved"], inc["clean_runs"]), ("awaiting_approval", None, 0))
+        self.assertEqual([a["status"] for a in s.rows("SELECT status FROM doctor_approvals")], ["pending"])
+        self.assertFalse(any("已恢复" in m["text"] for m in s.rows("SELECT text FROM doctor_msgs")))
+        # back: the same alert is the same incident, no reopen, the approval still there
+        d.report({"run": {"checks": {"alerts": "ok"}}, "findings": [f]}, now=t + 3 * 3600)
+        self.assertEqual(s.one("SELECT reopened FROM doctor_incidents WHERE fp='fpA'")["reopened"], 0)
+        self.assertEqual(len(d.view(now=t + 3 * 3600)["approvals"]), 1)
+        # the check_error incident resolves once its check (alerts) runs fine twice
+        for i in (4, 5):
+            d.report({"run": {"checks": {"alerts": "ok"}}, "findings": [f]}, now=t + 3600 * i)
+        self.assertEqual(s.one("SELECT status FROM doctor_incidents WHERE fp='ce'")["status"], "resolved")
+
+    def test_fix2_findings_named_differently_from_their_check(self):
+        t = 1_000_000
+        mk = lambda fp_, check: {"fp": fp_, "check": check, "severity": "warning", "target": {"ns": "a", "kind": "Pod", "name": fp_},
+                                 "summary": fp_, "plan": {"status": "open"}}
+        self.d.report({"run": {"checks": {"pods": "ok", "cronjobs": "ok"}, "canary": "ok"},
+                       "findings": [mk("r", "restarts"), mk("j", "stale_jobs"), mk("c", "doctor_canary")]}, now=t)
+        st = lambda fp_: self.store.one("SELECT status FROM doctor_incidents WHERE fp=?", (fp_,))["status"]
+        for i in (1, 2):  # pods ran, cronjobs failed, the canary was not ok
+            self.d.report({"run": {"checks": {"pods": "ok", "cronjobs": "boom"}, "canary": "canary 得到 HTTP 500"}}, now=t + i)
+        self.assertEqual((st("r"), st("j"), st("c")), ("resolved", "open", "open"))
+        for i in (3, 4):
+            self.d.report({"run": {"checks": {"pods": "ok", "cronjobs": "ok"}, "canary": "ok"}}, now=t + i)
+        self.assertEqual((st("j"), st("c")), ("resolved", "resolved"))
+        # a run without checks (the doctor's crash report) changes nothing
+        self.d.report({"run": {"checks": {"pods": "ok"}}, "findings": [mk("r2", "restarts")]}, now=t + 10)
+        for i in (11, 12):
+            self.d.report({"run": {"checks": {}, "error": "crash"}, "findings": []}, now=t + i)
+        self.assertEqual(st("r2"), "open")
+
+
+class Fix3EphemeralNodeOff(Base):
+    GPU = {"nodeSelector": {"gpu": "true"}}
+    AFF = {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+        {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": ["ubuntu-5090"]}]}]}}}}
+
+    def cluster(self, present=True):
+        n1 = node("n1")
+        n1["metadata"]["labels"] = {"kubernetes.io/hostname": "n1"}
+        eph = node("ubuntu-5090", ready=False, ephemeral=True)
+        eph["metadata"]["labels"] = {"kubernetes.io/hostname": "ubuntu-5090", "gpu": "true"}
+        self.o["nodes"] = [n1, eph] if present else [n1]
+        self.o["replicasets"] = [rs("ai", "ollama-1", "ollama"), rs("apps", "web-1", "web"), rs("apps", "typo-1", "typo")]
+        ollama = deployment("ai", "ollama", 1, 0, avail_since=NOW - 7200)
+        ollama["spec"]["template"] = {"spec": dict(self.GPU)}
+        web = deployment("apps", "web", 2, 1, avail_since=NOW - 7200)
+        typo = deployment("apps", "typo", 1, 0, avail_since=NOW - 7200)
+        typo["spec"]["template"] = {"spec": {"nodeSelector": {"gpu": "ture"}}}
+        self.o["deployments"] = [ollama, web, typo]
+        pend = lambda ns, name, owner, spec: {**pod(ns, name, owner, phase="Pending", ready=False, created=NOW - 1800, node=None),
+                                              "spec": dict(spec)}
+        self.o["pods"] = [
+            pend("ai", "ollama-1-a", ("ReplicaSet", "ollama-1"), self.GPU),  # can only run on the GPU node
+            pend("ai", "pinned", None, self.AFF),  # required affinity to the desktop by hostname
+            crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1"), node="ubuntu-5090"),  # bound to it
+            pod("apps", "web-1-b", ("ReplicaSet", "web-1")),
+            pend("apps", "typo-1-a", ("ReplicaSet", "typo-1"), {"nodeSelector": {"gpu": "ture"}}),  # matches nothing: a fault
+        ]
+
+    def test_fix3_desktop_off_is_info_only(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                self.cluster(present)
+                st = {"ephemeral_nodes": {"ubuntu-5090": {"gpu": "true"}}}  # seen before, when it was on
+                c = ctx(self.api, st)
+                found = checks.check_nodes(c) + checks.check_pods(c) + checks.check_workloads(c)
+                self.assertEqual(sorted((f["check"], f["target"]["name"]) for f in found),
+                                 [("pods", "typo-1-a"), ("workloads", "typo")])  # only the real fault
+                self.assertTrue(any("ollama-1-a" in n for n in c.notes))
+                self.assertTrue(any("ollama" in n and "Deployment" in n for n in c.notes))
+                self.assertTrue(any("web" in n and "1/2" in n for n in c.notes))
+                self.assertTrue(any("pinned" in n for n in c.notes))
+
+    def test_fix3_whole_run_no_incident_no_action(self):
+        self.cluster()
+        self.o["deployments"] = self.o["deployments"][:2]
+        self.o["pods"] = self.o["pods"][:4]
+        h = FakeHub()
+        s, f, actions = doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW, checks_list=RUN_CHECKS, llm=no_llm, image="img")
+        self.assertEqual((f, actions, self.api.writes), ([], [], []))
+        self.assertTrue(s["ok"])
+        self.assertIn("ubuntu-5090", h.reports[0]["state"]["ephemeral_nodes"])  # remembered for when it is gone
+
+    def test_fix3_the_desktop_on_is_checked_like_any_node(self):
+        self.cluster()
+        self.o["nodes"][1]["status"]["conditions"][0]["status"] = "True"
+        names = {f["target"]["name"] for f in checks.check_pods(ctx(self.api))}
+        self.assertIn("web-1-a", names)  # its crash pod counts again
+        self.assertIn("ollama-1-a", names)  # and Pending for the GPU node is a fault while the node is up
+
+
+class Fix4Scrubber(unittest.TestCase):
+    def test_fix4_url_userinfo_any_characters(self):
+        cases = {"postgres://app:ab/cd+ef@db:5432/x": "postgres://app:***@db:5432/x",
+                 "postgres://app:p@ss@db/x": "postgres://app:***@db/x",
+                 "redis://:s3cr3t/x@redis:6379": "redis://:***@redis:6379",
+                 "https://user:pa ss@h": "https://user:***@h",
+                 "scheme://user:p/a@ss@host": "scheme://user:***@host",
+                 "dial mongodb://root:pw@mongo:27017 failed": "dial mongodb://root:***@mongo:27017 failed"}
+        for text, want in cases.items():
+            self.assertEqual(diag.scrub(text), want, text)
+
+    def test_fix4_secret_keys(self):
+        for key in ("PASS", "DB_PASS", "password", "Passwd", "client_secret", "SECRET", "GITHUB_TOKEN", "token",
+                    "api_key", "APIKEY", "ssh-key", "AWS_SECRET_ACCESS_KEY", "credentials", "GOOGLE_CREDENTIALS"):
+            for fmt in ("{k}=v4lue", "{k}: v4lue", '{k}="v4 lue"', "{k}='v4lue'", '"{k}": "v4lue"', '{k} = v4lue,more'):
+                text = "x " + fmt.format(k=key) + " end"
+                out = diag.scrub(text)
+                self.assertNotIn("v4", out, text)
+                self.assertTrue(out.startswith("x ") and out.endswith(" end"), out)
+                self.assertIn(key, out)
+
+    def test_fix4_auth_headers_and_blobs(self):
+        b64 = "QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTA="
+        secrets = {"Bearer eyJabc.def.ghi1234": "eyJabc", "basic dXNlcjpwYXNzd29yZA==": "dXNlcjpw",
+                   f"blob {b64} end": "QWxhZGRp", "url-safe x9Fz_-Q3rT7mK2pL8vN4wB6yH1cJ5dG0sA end": "x9Fz",
+                   "hex 9f86d081884c7d659a2feaa0c55ad015 end": "9f86d0", "sha 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08": "9F86"}
+        for text, secret in secrets.items():
+            self.assertNotIn(secret, diag.scrub(text), text)
+
+    def test_fix4_ordinary_lines_stay_readable(self):
+        lines = ["connection refused to postgres:5432",
+                 "GET /api/v1/namespaces/apps/pods 200 12ms",
+                 "pod kube-prometheus-stack-operator-5f9c7d8b4-x2x9q restarted",
+                 "open /var/lib/rancher/k3s/agent/containerd/io.containerd.runtime.v2.task: no such file",
+                 "request 123e4567-e89b-12d3-a456-426614174000 done",
+                 "Back-off restarting failed container app in pod web-7f9c_apps(1a2b)",
+                 "https://git.dev.example.com/api/healthz returned 503",
+                 "Readiness probe failed: HTTP probe failed with statuscode: 500",
+                 "0/3 nodes are available: 1 node(s) had untolerated taint {example.com/ephemeral: }",
+                 "level=info msg=\"reconcile done\" controller=HelmRelease name=kube-prometheus-stack"]
+        for line in lines:
+            self.assertEqual(diag.scrub(line), line)
+
+
+class Fix5ReopenAsksAgain(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        self.d = doctor_hub.Doctor(self.store, None, {"U1"}, "C1", log=lambda *a: None)
+
+    def statuses(self):
+        return [a["status"] for a in self.store.rows("SELECT status FROM doctor_approvals ORDER BY id")]
+
+    def test_fix5_reopened_incident_gets_a_new_approval(self):
+        run = {"checks": {"pods": "ok"}}
+        self.d.report({"run": run, "findings": [F(status="awaiting_approval", proposals=[ACT])]}, NOW)
+        self.d.report({"run": run, "findings": []}, NOW + 3600)
+        self.d.report({"run": run, "findings": []}, NOW + 7200)
+        self.assertEqual(self.statuses(), ["obsolete"])
+        self.d.report({"run": run, "findings": [F(status="awaiting_approval", proposals=[ACT])]}, NOW + 3 * 3600)
+        self.assertEqual(self.statuses(), ["obsolete", "pending"])
+        self.assertEqual([a["seq"] for a in self.d.view(NOW + 3 * 3600)["approvals"]], [2])
+        self.assertIn("需要你批准", self.store.rows("SELECT text FROM doctor_msgs ORDER BY id")[-1]["text"])
+
+    def test_fix5_only_open_approvals_block_a_new_one(self):
+        rep = lambda t: self.d.report({"run": {"checks": {"pods": "ok"}}, "findings": [F(status="awaiting_approval", proposals=[ACT])]}, t)
+        rep(NOW)
+        aid = self.d.view(NOW)["approvals"][0]
+        for status in ("approved", "dispatched"):
+            self.store.x("UPDATE doctor_approvals SET status=?, dispatched=? WHERE id=?", (status, NOW + 50, aid["id"]))
+            rep(NOW + 60)
+            self.assertEqual(len(self.statuses()), 1, status)
+        for i, status in enumerate(("done", "failed", "rejected", "expired")):
+            last = self.store.one("SELECT MAX(id) m FROM doctor_approvals")["m"]
+            self.store.x("UPDATE doctor_approvals SET status=? WHERE id=?", (status, last))
+            rep(NOW + 120 + i)
+            self.assertEqual(self.statuses()[-1], "pending", status)
+            self.assertEqual(len(self.statuses()), i + 2)
+
+
+class Fix6UnknownResults(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        self.slack = FakeSlack()
+        self.d = doctor_hub.Doctor(self.store, self.slack, {"U1"}, "C1", log=lambda *a: None)
+
+    def test_fix6_dispatched_without_done_becomes_unknown(self):
+        keys = {"db/Pod/pg-0": ["db/Pod/pg-0", "db/StatefulSet/pg"]}
+        self.d.report({"run": {"checks": {"pods": "ok"}}, "state": {},
+                       "findings": [F(status="awaiting_approval", proposals=[ACT], keys=keys)]}, NOW)
+        a = self.d.view(NOW)["approvals"][0]
+        self.d.decide(a["id"], "approve", "alice", hash_=a["hash"], now=NOW)
+        self.assertEqual(len(self.d.state_for_doctor(NOW + 10, task="approvals")["approved"]), 1)
+        self.d.tick(NOW + 300)  # 5 minutes: still waiting
+        self.assertEqual(self.store.one("SELECT status FROM doctor_approvals WHERE id=?", (a["id"],))["status"], "dispatched")
+        view = self.d.view(NOW + 611)
+        self.assertEqual(self.store.one("SELECT status, result FROM doctor_approvals WHERE id=?", (a["id"],)),
+                         {"status": "unknown", "result": "结果未知，请检查"})
+        entry = view["open"][0]["actions"][-1]
+        self.assertEqual((entry["unknown"], entry["result"], entry["label"]), (True, "结果未知，请检查", "restart_pod(db, pg-0)"))
+        acted = self.d.state_for_doctor(NOW + 620)["state"]["acted"]
+        self.assertEqual(acted, {"db/Pod/pg-0": int(NOW + 10), "db/StatefulSet/pg": int(NOW + 10)})
+        self.d.post(NOW + 620)
+        self.assertIn("结果未知，请检查", self.slack.posts[-1][1])
+        self.assertEqual(self.slack.posts[-1][2], self.slack.posts[0][2] or "1001.0001")
+        # a late result still counts
+        self.assertEqual(self.d.approval_done(a["id"], {"ok": True, "result": "已删除", "keys": ["db/StatefulSet/pg"]}, NOW + 700)[0], 200)
+        self.assertEqual(self.store.one("SELECT status FROM doctor_approvals WHERE id=?", (a["id"],))["status"], "done")
+
+    def test_fix6_approvals_task_reports_every_result_even_when_one_post_fails(self):
+        api = FakeAPI()
+        try:
+            api.objs["pods"] = [crash_pod("db", "pg-0", ("StatefulSet", "pg")), crash_pod("db", "pg-1", ("StatefulSet", "pg"))]
+            h = FakeHub(approved=[{"id": 1, "fp": "f", "action": {"type": "restart_pod", "args": {"ns": "db", "pod": "pg-0"}}},
+                                  {"id": 2, "fp": "f", "action": {"type": "restart_pod", "args": {"ns": "db", "pod": "pg-1"}}}])
+            real = h.__call__
+            fails = {"n": 0}
+
+            def flaky(method, path, body=None):
+                if path.endswith("/1/done") and fails["n"] < 2:
+                    fails["n"] += 1
+                    raise doctor.HubError("HTTP 502")
+                return real(method, path, body)
+            s, out = doctor.run_approvals(api.client, flaky, mode="fix", cfg=CFG, now=NOW, image="img")
+            self.assertEqual(sorted(h.done), [2])
+            self.assertIn("#1", s["error"])
+            self.assertEqual(h.done[2]["keys"], ["db/Pod/pg-1", "db/StatefulSet/pg"])
+        finally:
+            api.close()
+
+
+class Fix7WorkloadRestartRules(Base):
+    def test_fix7_workload_only_proposes_restartable_pods(self):
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["deployments"] = [deployment("apps", "web", 2, 0, avail_since=NOW - 3600)]
+        self.o["pods"] = [pod("apps", "web-1-a", ("ReplicaSet", "web-1"), waiting="ImagePullBackOff", ready=False),
+                          pod("apps", "web-1-b", ("ReplicaSet", "web-1"), waiting="CreateContainerConfigError", ready=False)]
+        (w,) = checks.check_workloads(ctx(self.api))
+        self.assertEqual((w["fix"], w["evidence"]["bad_pods"]), ([], ["web-1-a", "web-1-b"]))
+        self.o["pods"].append(crash_pod("apps", "web-1-c", ("ReplicaSet", "web-1")))
+        (w,) = checks.check_workloads(ctx(self.api))
+        self.assertEqual(w["fix"], [{"type": "restart_pod", "args": {"ns": "apps", "pod": "web-1-c"}}])
+
+    def test_fix7_six_hours_per_controller_owner(self):
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["pods"] = [crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1")), crash_pod("apps", "web-1-b", ("ReplicaSet", "web-1"))]
+        st = {}
+        p = pb.Playbook(self.api.client, CFG, st, "fix", NOW)
+        self.assertTrue(p.run({"type": "restart_pod", "args": {"ns": "apps", "pod": "web-1-a"}})["ok"])
+        r = p.run({"type": "restart_pod", "args": {"ns": "apps", "pod": "web-1-b"}})
+        self.assertIn("6 小时", r["result"])
+        self.assertEqual(st["acted"], {"apps/Pod/web-1-a": int(NOW), "apps/Deployment/web": int(NOW)})
+
+    def test_fix7_pod_a_then_pod_b_of_one_deployment_by_either_finding(self):
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["deployments"] = [deployment("apps", "web", 2, 0, avail_since=NOW - 3600)]
+        self.o["pods"] = [crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1")), pod("apps", "web-1-x", ("ReplicaSet", "web-1"), ready=False,
+                                                                                        ready_since=NOW - 3600)]
+        h = FakeHub()
+        doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW, checks_list=RUN_CHECKS[1:3], llm=no_llm)
+        self.assertEqual([w[1] for w in self.api.writes], ["/api/v1/namespaces/apps/pods/web-1-a"])
+        # an hour later another pod of the Deployment crashes: neither the pods nor the workload finding restarts it
+        self.o["pods"] = [crash_pod("apps", "web-1-b", ("ReplicaSet", "web-1")), crash_pod("apps", "web-1-c", ("ReplicaSet", "web-1"))]
+        llm = llm_answer({"diagnosis": "x", "confidence": 0.5, "actions": [], "manual_steps": []})
+        _, f, _ = doctor.run(self.api.client, h, mode="fix", cfg=CFG, now=NOW + 3600, checks_list=RUN_CHECKS[1:3], llm=llm)
+        self.assertEqual(len(self.api.writes), 1)
+        self.assertTrue(all(any("6 小时" in n or "已经试过" in n for n in x["plan"]["notes"]) for x in f), [x["plan"]["notes"] for x in f])
+
+
+class Fix8LowOnes(Base):
+    def test_fix8_pod_fp_is_per_owner_not_per_problem(self):
+        self.o["replicasets"] = [rs("apps", "web-1", "web")]
+        self.o["pods"] = [crash_pod("apps", "web-1-a", ("ReplicaSet", "web-1"))]
+        crash = checks.check_pods(ctx(self.api))[0]["fp"]
+        self.o["pods"] = [pod("apps", "web-1-a", ("ReplicaSet", "web-1"), ready=False, ready_since=NOW - 3600)]
+        notready = checks.check_pods(ctx(self.api))
+        self.assertEqual([x["fp"] for x in notready], [crash])
+        self.o["pods"] = [pod("apps", "web-2-z", ("ReplicaSet", "web-2"), ready=False, ready_since=NOW - 3600)]
+        self.o["replicasets"].append(rs("apps", "web-2", "web"))  # a rollout: a new ReplicaSet, same Deployment
+        self.assertEqual(checks.check_pods(ctx(self.api))[0]["fp"], crash)
+        # restarts of bare pods are separate incidents
+        self.o["pods"] = [pod("apps", "b1", None, restarts=1), pod("apps", "b2", None, restarts=1)]
+        st = {}
+        checks.check_pods(ctx(self.api, st))
+        self.o["pods"] = [pod("apps", "b1", None, restarts=9), pod("apps", "b2", None, restarts=9)]
+        self.assertEqual(len({x["fp"] for x in checks.check_pods(ctx(self.api, st))}), 2)
+
+    def test_fix8_alerts_suppressed_only_when_a_check_covers_the_object(self):
+        names = ["KubeJobFailed", "KubeJobNotCompleted", "KubeDaemonSetMisScheduled", "KubeDeploymentRolloutStuck",
+                 "KubeDeploymentGenerationMismatch", "KubeStatefulSetGenerationMismatch", "KubeStatefulSetUpdateNotRolledOut",
+                 "KubeDaemonSetRolloutStuck", "KubePodCrashLooping", "KubeDeploymentReplicasMismatch", "KubeNodeNotReady"]
+        alerts = [{"labels": {"alertname": n, "severity": "warning", "namespace": "agents", "job_name": "lone"}, "fingerprint": n}
+                  for n in names]
+        alerts.append({"labels": {"alertname": "KubeJobFailed", "severity": "warning", "namespace": "agents", "job_name": "backup-1"},
+                       "fingerprint": "cj"})
+        self.o["jobs"] = [job("agents", "backup-1", "backup", "failed", NOW - 600), job("agents", "lone", None, "failed", NOW - 600)]
+        srv = alert_server(alerts)
+        try:
+            out = checks.check_alerts(ctx(self.api, cfg={**CFG, "alertmanager_url": f"http://127.0.0.1:{srv.server_port}"}))
+        finally:
+            srv.shutdown()
+        self.assertEqual(sorted(f["evidence"]["labels"]["alertname"] for f in out), sorted(names[:8]))
+        self.assertEqual([f["evidence"]["labels"]["job_name"] for f in out if f["target"]["name"] == "KubeJobFailed"], ["lone"])
+
+    def test_fix8_tier2_needs_approved_true(self):
+        self.o["pods"] = [crash_pod("db", "pg-0", ("StatefulSet", "pg"))]
+        p = pb.Playbook(self.api.client, CFG, {}, "fix", NOW)
+        a = {"type": "restart_pod", "args": {"ns": "db", "pod": "pg-0"}}
+        r = p.run(a)
+        self.assertEqual((r["ok"], r.get("skipped")), (False, True))
+        self.assertIn("批准", r["result"])
+        self.assertEqual(self.api.writes, [])
+        self.assertTrue(p.run(a, approved=True)["ok"])
+
+    def test_fix8_hub_prunes_acted_and_old_messages(self):
+        store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        d = doctor_hub.Doctor(store, None, {"U1"}, "C1", log=lambda *a: None)
+        store.set_cfg("doctor_state", {"acted": {"old/Pod/x": int(NOW - 7 * 3600), "new/Pod/y": int(NOW - 3600)}})
+        store.x("INSERT INTO doctor_msgs(incident_id,ts,text,posted) VALUES(1,?,'old','1.1')", (NOW - 31 * 86400,))
+        store.x("INSERT INTO doctor_msgs(incident_id,ts,text,posted) VALUES(1,?,'recent','1.2')", (NOW - 86400,))
+        store.x("INSERT INTO doctor_msgs(incident_id,ts,text) VALUES(1,?,'unsent')", (NOW - 31 * 86400,))
+        d.report({"run": {}, "findings": [], "state": {"acted": {"run/Pod/z": int(NOW - 8 * 3600)}}}, NOW)
+        self.assertEqual(store.cfg("doctor_state")["acted"], {"new/Pod/y": int(NOW - 3600)})
+        self.assertEqual(sorted(m["text"] for m in store.rows("SELECT text FROM doctor_msgs")), ["recent", "unsent"])
+
+    def test_fix8_esc_keeps_the_bots_mentions(self):
+        self.assertEqual(doctor_hub.esc("<@UOWNER>"), "<@UOWNER>")
+        self.assertEqual(doctor_hub.esc("hi <@U123> <!channel>"), "hi &lt;@U123&gt; &lt;!channel&gt;")
+        self.assertEqual(doctor_hub.esc("<@UOWNER> & co"), "&lt;@UOWNER&gt; &amp; co")
+        store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        slack = FakeSlack()
+        d = doctor_hub.Doctor(store, slack, {"UOWNER"}, "C1", log=lambda *a: None)
+        d.report({"run": {}, "findings": [F(status="awaiting_approval", proposals=[ACT])]}, NOW)
+        d.post(NOW)
+        root = store.one("SELECT thread_ts FROM doctor_incidents")["thread_ts"]
+        d.slack_command({"channel": "C1", "ts": "2000.1", "thread_ts": root, "user": "UOWNER"}, "批准", NOW)
+        d.post(NOW)
+        self.assertTrue(slack.posts[-1][1].startswith("👍 <@UOWNER> 批准了"), slack.posts[-1][1])
 
 
 if __name__ == "__main__":

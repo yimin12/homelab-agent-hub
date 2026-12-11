@@ -25,16 +25,16 @@ WORKLOAD_AFTER = 900  # ready < desired > 15 min
 ARGO_AFTER = 900
 CERT_DAYS = 14
 RESTART_SPIKE = 3
-# Alerts the native checks already own (they map to a check above, so they are not reported twice) and the
-# always-firing meta alerts.
+# Alerts a native check already covers for the object they are about (so they are not reported twice), and the
+# always-firing meta alerts. Only what a check really sees: pod state, ready replicas, node readiness, and failed
+# Jobs of a CronJob (KubeJobFailed is suppressed only for those: see _covered_by_check). Rollout-stuck and
+# generation-mismatch alerts, KubeDaemonSetMisScheduled and KubeJobNotCompleted are never suppressed: no
+# check looks at those.
 IGNORED_ALERTS = {"Watchdog", "InfoInhibitor"}
 OWNED_ALERTS = {
     "KubePodCrashLooping": "pods", "KubePodNotReady": "pods", "KubeContainerWaiting": "pods",
-    "KubeDeploymentReplicasMismatch": "workloads", "KubeDeploymentRolloutStuck": "workloads",
-    "KubeDeploymentGenerationMismatch": "workloads", "KubeStatefulSetReplicasMismatch": "workloads",
-    "KubeStatefulSetGenerationMismatch": "workloads", "KubeStatefulSetUpdateNotRolledOut": "workloads",
-    "KubeDaemonSetRolloutStuck": "workloads", "KubeDaemonSetNotScheduled": "workloads",
-    "KubeDaemonSetMisScheduled": "workloads", "KubeJobFailed": "cronjobs", "KubeJobNotCompleted": "cronjobs",
+    "KubeDeploymentReplicasMismatch": "workloads", "KubeStatefulSetReplicasMismatch": "workloads",
+    "KubeDaemonSetNotScheduled": "workloads", "KubeJobFailed": "cronjobs",
     "KubeNodeNotReady": "nodes", "KubeNodeUnreachable": "nodes",
 }
 
@@ -101,15 +101,45 @@ class Ctx:
         s.setdefault(key, self.now)
         return min(x for x in (k8s_ts, s[key]) if x is not None)
 
-    def down_ephemeral_nodes(self):
-        if "down_eph" not in self._cache:
-            down = set()
+    def ephemeral_nodes(self):
+        """{name: labels} of every ephemeral node (taint example.com/ephemeral): those in the node list, those seen
+        before (kept in the doctor state, so a node that is gone from the list is still known) and those named
+        in the config (ephemeral_nodes)."""
+        if "eph" not in self._cache:
+            known = self.state.setdefault("ephemeral_nodes", {})
             for n in self.list("/api/v1/nodes"):
-                ready = cond(n, "Ready")
-                if (ready or {}).get("status") != "True" and is_ephemeral(n):
-                    down.add(name_of(n))
+                if is_ephemeral(n):
+                    known[name_of(n)] = dict((n.get("metadata") or {}).get("labels") or {})
+                else:
+                    known.pop(name_of(n), None)
+            for name in self.cfg.get("ephemeral_nodes") or []:
+                known.setdefault(name, {})
+            self._cache["eph"] = {k: {"kubernetes.io/hostname": k, **(v or {})} for k, v in known.items()}
+        return self._cache["eph"]
+
+    def down_ephemeral_nodes(self):
+        """Names of the ephemeral nodes that are NotReady or absent from the node list (switched off)."""
+        if "down_eph" not in self._cache:
+            present = {name_of(n): n for n in self.list("/api/v1/nodes")}
+            down = set()
+            for name in self.ephemeral_nodes():
+                n = present.get(name)
+                if n is None or (cond(n, "Ready") or {}).get("status") != "True":
+                    down.add(name)
             self._cache["down_eph"] = down
         return self._cache["down_eph"]
+
+    def only_down_ephemeral(self, pod_spec):
+        """True when a pod spec's nodeSelector and required node affinity can only match ephemeral nodes, and
+        one of those is down: it cannot run anywhere else while that node is off."""
+        down = self.down_ephemeral_nodes()
+        if not down:
+            return False
+        eph = self.ephemeral_nodes()
+        others = [n for n in self.list("/api/v1/nodes") if name_of(n) not in eph]
+        if any(node_matches(pod_spec, name_of(n), (n.get("metadata") or {}).get("labels") or {}) for n in others):
+            return False
+        return any(node_matches(pod_spec, name, eph[name]) for name in down)
 
     def rs_owner(self, ns, rs_name):
         """ReplicaSet -> (kind, name) of its Deployment, or None."""
@@ -142,10 +172,54 @@ def is_ephemeral(node):
     return any(t.get("key") == EPHEMERAL_TAINT for t in (node.get("spec") or {}).get("taints") or [])
 
 
+def _expr_ok(e, value, present):
+    op, vals = e.get("operator"), e.get("values") or []
+    if op == "In":
+        return present and value in vals
+    if op == "NotIn":
+        return not present or value not in vals
+    if op == "Exists":
+        return present
+    if op == "DoesNotExist":
+        return not present
+    if op in ("Gt", "Lt") and present and vals:
+        try:
+            return int(value) > int(vals[0]) if op == "Gt" else int(value) < int(vals[0])
+        except ValueError:
+            return False
+    return False
+
+
+def node_matches(pod_spec, name, labels):
+    """Whether a node (name, labels) satisfies a pod spec's nodeSelector and requiredDuringScheduling node
+    affinity (terms ORed, expressions ANDed). Taints and tolerations are not considered."""
+    spec = pod_spec or {}
+    for k, v in (spec.get("nodeSelector") or {}).items():
+        if labels.get(k) != v:
+            return False
+    req = (((spec.get("affinity") or {}).get("nodeAffinity") or {})
+           .get("requiredDuringSchedulingIgnoredDuringExecution") or {})
+    terms = req.get("nodeSelectorTerms") or []
+    if not terms:
+        return True
+    for t in terms:
+        exprs, fields = t.get("matchExpressions") or [], t.get("matchFields") or []
+        if not exprs and not fields:
+            continue  # an empty term matches nothing
+        if all(e.get("key") == "metadata.name" for e in fields) and \
+                all(_expr_ok(e, labels.get(e.get("key")), e.get("key") in labels) for e in exprs) and \
+                all(_expr_ok(e, name, True) for e in fields):
+            return True
+    return False
+
+
 # --- nodes ---------------------------------------------------------------------------------------------
 
 def check_nodes(c):
     out = []
+    present = {name_of(n) for n in c.list("/api/v1/nodes")}
+    for name in sorted(c.down_ephemeral_nodes() - present):
+        c.notes.append(f"节点 {name} 不在节点列表里（ephemeral，可能关机了，不算故障）")
     for n in c.list("/api/v1/nodes"):
         ready = cond(n, "Ready") or {}
         if ready.get("status") == "True":
@@ -211,6 +285,18 @@ def _owner_label(o):
     return f"{o[0]}/{o[1]}" if o else "无控制器"
 
 
+RESTART_CLASSES = ("crash", "notready")  # the pod problems a restart may fix (pods and workloads checks)
+CLASS_ORDER = ("crash", "config", "image", "notready", "pending")  # which problem names a mixed group
+
+
+def restartable(pod, now):
+    """A pod the doctor may propose restart_pod for: its problem is crash or notready, and its direct
+    controller is a ReplicaSet, DaemonSet or StatefulSet."""
+    prob = pod_problem(pod, now)
+    direct = owners(pod)[0][0] if owners(pod) else None
+    return bool(prob) and prob[0] in RESTART_CLASSES and direct in ("ReplicaSet", "DaemonSet", "StatefulSet")
+
+
 def check_pods(c):
     out, counts = [], {}
     prev = c.state.get("restarts") or {}
@@ -229,27 +315,33 @@ def check_pods(c):
         if direct == "Job" and (p.get("status") or {}).get("phase") == "Failed":
             continue  # a failed Job's pod: the cronjob checks own it
         prob = pod_problem(p, c.now)
+        if prob and prob[0] == "pending" and c.only_down_ephemeral(p.get("spec")):
+            c.notes.append(f"{ns}/{name} Pending：只能调度到关机的 ephemeral 节点（不算故障）")
+            continue
         if prob:
-            key = (ns, owner or ("Pod", name), prob[0])
-            grouped.setdefault(key, []).append((p, prob[1]))
+            # one group (one incident) per controller, whatever the problem: a crash <-> notready flap or a
+            # replaced pod keeps its incident
+            grouped.setdefault((ns, owner or ("Pod", name)), []).append((p, prob))
         if uid in prev and total - int(prev[uid]) >= RESTART_SPIKE:
             out.append(finding("restarts", "warning", ns, "Pod", name,
                                f"{ns}/{name} 一小时内重启了 {total - int(prev[uid])} 次（{_owner_label(owner)}）",
                                {**pod_evidence(p), "restarts_before": prev[uid], "restarts_now": total},
-                               key=f"{ns}/{_owner_label(owner)}", owner=owner and list(owner)))
+                               key=f"{ns}/{owner[0]}/{owner[1]}" if owner else f"{ns}/Pod/{name}", owner=owner and list(owner)))
     c.state["restarts"] = counts
-    for (ns, owner, klass), pods in grouped.items():
-        p, reason = pods[0]
+    for (ns, owner), pods in grouped.items():
+        pods.sort(key=lambda x: CLASS_ORDER.index(x[1][0]))
+        p, (klass, reason) = pods[0]
         name = name_of(p)
-        direct = owners(p)[0][0] if owners(p) else None
-        fix = [{"type": "restart_pod", "args": {"ns": ns, "pod": name}}] if klass in ("crash", "notready") and \
-            direct in ("ReplicaSet", "DaemonSet", "StatefulSet") else []
-        sev = "critical" if klass in ("crash", "config") and len(pods) > 1 else "warning"
+        restart = next((x for x, _ in pods if restartable(x, c.now)), None)
+        fix = [{"type": "restart_pod", "args": {"ns": ns, "pod": name_of(restart)}}] if restart is not None else []
+        same = [x for x in pods if x[1][0] in ("crash", "config")]
+        sev = "critical" if klass in ("crash", "config") and len(same) > 1 else "warning"
         label = _owner_label(owner) if owner[0] != "Pod" else "无控制器"
         out.append(finding("pods", sev, ns, "Pod", name,
                            f"{ns}/{name} {reason}（{label}，共 {len(pods)} 个 pod）",
-                           {**pod_evidence(p), "pods": [name_of(x) for x, _ in pods][:10]},
-                           key=f"{ns}/{owner[0]}/{owner[1]}/{klass}", fix=fix, owner=list(owner) if owner[0] != "Pod" else None))
+                           {**pod_evidence(p), "pods": [name_of(x) for x, _ in pods][:10],
+                            "problems": sorted({x[1][0] for x in pods})},
+                           key=f"{ns}/{owner[0]}/{owner[1]}", fix=fix, owner=list(owner) if owner[0] != "Pod" else None))
     return out
 
 
@@ -279,8 +371,7 @@ def check_workloads(c):
             ns, name = ns_of(w), name_of(w)
             pods = _owned_pods(c, ns, kind, meta.get("uid"), name)
             if kind == "DaemonSet":
-                on_down = sum(1 for p in pods if (p.get("spec") or {}).get("nodeName") in down)
-                desired = int(st.get("desiredNumberScheduled") or 0) - on_down
+                desired = int(st.get("desiredNumberScheduled") or 0)
                 ready = int(st.get("numberReady") or 0)
             else:
                 desired = int(spec.get("replicas") if spec.get("replicas") is not None else 1)
@@ -288,6 +379,18 @@ def check_workloads(c):
             key = f"workload:{ns}/{kind}/{name}"
             if desired <= 0 or ready >= desired:
                 continue
+            # the shortfall the switched-off ephemeral node causes is not a fault: its pods bound to that node,
+            # its Pending pods that can only run there, and all of a workload that can only run there
+            tmpl = ((spec.get("template") or {}).get("spec")) or {}
+            if c.only_down_ephemeral(tmpl):
+                c.notes.append(f"{kind} {ns}/{name} 就绪 {ready}/{desired}：只能跑在关机的 ephemeral 节点上（不算故障）")
+                continue
+            excused = sum(1 for p in pods if (p.get("spec") or {}).get("nodeName") in down
+                          or ((p.get("status") or {}).get("phase") == "Pending" and c.only_down_ephemeral(p.get("spec"))))
+            if excused and ready + excused >= desired:
+                c.notes.append(f"{kind} {ns}/{name} 就绪 {ready}/{desired}：缺的 {desired - ready} 个在关机的 ephemeral 节点上（不算故障）")
+                continue
+            desired -= excused
             k8s = None
             if kind == "Deployment":
                 av = cond(w, "Available") or {}
@@ -296,9 +399,12 @@ def check_workloads(c):
             if c.now - since <= WORKLOAD_AFTER:
                 continue
             bad = [p for p in pods if pod_problem(p, c.now) and (p.get("spec") or {}).get("nodeName") not in down]
+            # the same rule as the pods check: only crash / notready pods of a ReplicaSet or DaemonSet (the 6 h
+            # limit is per controller owner, agents/doctor_playbook.py)
+            restart = [p for p in bad if restartable(p, c.now)]
             fix = []
-            if bad and kind in ("Deployment", "DaemonSet"):
-                fix = [{"type": "restart_pod", "args": {"ns": ns, "pod": name_of(bad[0])}}]
+            if restart and kind in ("Deployment", "DaemonSet"):
+                fix = [{"type": "restart_pod", "args": {"ns": ns, "pod": name_of(restart[0])}}]
             out.append(finding("workloads", "critical" if ready == 0 else "warning", ns, kind, name,
                                f"{kind} {ns}/{name} 就绪 {ready}/{desired}，已持续 {int((c.now - since) // 60)} 分钟",
                                {"desired": desired, "ready": ready, "since": int(since),
@@ -406,6 +512,16 @@ def check_certs(c):
 
 # --- Alertmanager --------------------------------------------------------------------------------------
 
+def _covered_by_check(c, alertname, labels):
+    """An alert a native check already reports for the same object."""
+    if alertname not in OWNED_ALERTS:
+        return False
+    if alertname == "KubeJobFailed":  # only the failed Jobs of a CronJob are the cronjobs check's
+        ns, jname = labels.get("namespace", ""), labels.get("job_name", "")
+        return any(ns_of(j) == ns and name_of(j) == jname and cronjob_of(j) for j in c.list("/apis/batch/v1/jobs"))
+    return True
+
+
 def check_alerts(c):
     url = c.cfg.get("alertmanager_url") or ""
     if not url:
@@ -418,7 +534,7 @@ def check_alerts(c):
     for a in alerts if isinstance(alerts, list) else []:
         labels = a.get("labels") or {}
         name, sev = labels.get("alertname", ""), labels.get("severity")
-        if sev not in ("warning", "critical") or name in IGNORED_ALERTS or name in OWNED_ALERTS:
+        if sev not in ("warning", "critical") or name in IGNORED_ALERTS or _covered_by_check(c, name, labels):
             continue
         where = " ".join(str(labels.get(k, "")) for k in ("node", "instance", "kubernetes_node", "nodename"))
         if any(d and d in where for d in down):
@@ -512,5 +628,6 @@ def load_config(path=None):
                                       "immich/second-copy", "paperless/db-dump", "paperless/second-copy", "renovate/renovate",
                                       "vault/vault-backup", "vaultwarden/vaultwarden-backup"])
     cfg.setdefault("probes", DEFAULT_PROBES)
+    cfg.setdefault("ephemeral_nodes", ["ubuntu-5090"])  # also known when gone from the node list
     cfg["alertmanager_url"] = os.environ.get("ALERTMANAGER_URL", cfg.get("alertmanager_url", ""))
     return cfg

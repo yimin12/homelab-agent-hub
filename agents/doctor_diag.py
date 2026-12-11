@@ -25,28 +25,71 @@ SYSTEM = ("You are the on-call engineer of a small k3s homelab. Diagnose one inc
 
 # --- secrets ---------------------------------------------------------------------------------------------
 
+_SECRET_KEY = r"[A-Za-z0-9_.-]*?(?:pass|password|passwd|pwd|secret|token|key|apikey|credentials?)"
+# a value: quoted ("…", '…', or \"…\" inside an escaped string) up to its closing quote or the end of the line,
+# else up to the end of the token
+_KV = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _SECRET_KEY + r")(\\?[\"']?)(\s*[:=]\s*)"
+                 r"(?:(\\?[\"'])([^\n]*?)(?:\4|(?=\n)|$)|([^\s\"'\\]+))")
+_SECRET_KEY_ONLY = re.compile(r"(?i)^" + _SECRET_KEY + r"$")
+
+
+def _kv(m):
+    q = m.group(4) or ""
+    return f"{m.group(1)}{m.group(2)}{m.group(3)}{q}[已隐去]{q if q and m.group(0).endswith(q) else ''}"
+
+
+def _blob(m):
+    """base64 / base64url runs of 32+: only when they look random (upper, lower and digit; few slashes), so
+    paths and resource names stay readable."""
+    s = m.group(0)
+    body = s.rstrip("=")
+    if not (re.search(r"[A-Z]", body) and re.search(r"[a-z]", body) and re.search(r"[0-9]", body)):
+        return s
+    if body.count("/") > len(body) // 16:
+        return s
+    return "[长串已隐去]"
+
+
 _RULES = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[私钥已隐去]"),
     (re.compile(r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.I), r"\1 [已隐去]"),
     (re.compile(r"(authorization|proxy-authorization|x-[a-z-]*token|cookie|set-cookie)(\s*[:=]\s*)[^\n]+", re.I), r"\1\2[已隐去]"),
-    (re.compile(r"([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", re.I), r"\1[凭据已隐去]@"),
+    # URL userinfo, any characters in the password: split at the last @ of the line before the host (the
+    # password may hold /, @ and spaces); never across another scheme://
+    (re.compile(r"([a-z][a-z0-9+.-]*://)([^\s:/@?#]*):(?:(?!://)[^\n])*@(?=[^\s@/?#]+)", re.I), r"\1\2:***@"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+"), "[JWT 已隐去]"),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}"
                 r"|xapp-[A-Za-z0-9-]{10,}|sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|hv[sbr]\.[A-Za-z0-9_-]{20,}"
                 r"|AIza[0-9A-Za-z_-]{30,})"), "[令牌已隐去]"),
-    (re.compile(r"((?:[a-z0-9_.-]*?)(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key"
-                r"|client[_-]?secret|credentials?|auth)[a-z0-9_.-]*)(\"?\s*[:=]\s*\"?)([^\s\"',;&]+)", re.I), r"\1\2[已隐去]"),
-    (re.compile(r"\b[A-Fa-f0-9]{40,}\b"), "[长十六进制已隐去]"),
-    (re.compile(r"\b[A-Za-z0-9+/_-]{48,}={0,2}"), "[长串已隐去]"),
+    (_KV, _kv),
+    (re.compile(r"(?<![A-Za-z0-9])[A-Fa-f0-9]{32,}(?![A-Za-z0-9])"), "[长十六进制已隐去]"),
+    (re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])"), _blob),
 ]
 
 
 def scrub(text):
-    """Text with tokens, keys, passwords, bearer/basic auth and URL credentials replaced."""
+    """Text with tokens, keys, passwords, bearer/basic auth and URL credentials replaced. For text only:
+    never run it over a JSON dump (a replacement can eat a closing quote); use scrub_obj for structures."""
     s = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False, default=str)
     for rx, rep in _RULES:
         s = rx.sub(rep, s)
     return s
+
+
+def scrub_obj(obj, _key=None):
+    """A copy of a JSON-like value with every string leaf scrubbed (and the value of a key such as
+    "password" or "api_key" hidden whole). Dump it afterwards: the result is always valid JSON."""
+    if isinstance(obj, dict):
+        return {k: scrub_obj(v, k) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [scrub_obj(v) for v in obj]
+    if isinstance(obj, str):
+        if isinstance(_key, str) and _SECRET_KEY_ONLY.match(_key) and obj:
+            return "[已隐去]"
+        return scrub(obj)
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    return scrub(str(obj))
 
 
 # --- inputs ----------------------------------------------------------------------------------------------
@@ -80,7 +123,7 @@ def gather(kube, f):
 def prompt(f, logs, events):
     t = f["target"]
     allowed = ", ".join(f"{k}{list(pb.ARGS[k])}" for k in pb.TYPES)
-    ev = untrusted([{"sender": "cluster", "thread": "status", "text": scrub(json.dumps(f.get("evidence") or {}, ensure_ascii=False))}])
+    ev = untrusted([{"sender": "cluster", "thread": "status", "text": json.dumps(scrub_obj(f.get("evidence") or {}), ensure_ascii=False)}])
     lg = untrusted([{**m, "text": scrub(m["text"])} for m in logs]) if logs else "(none)"
     es = untrusted([{"sender": "cluster", "thread": "events", "text": scrub("\n".join(events))}]) if events else "(none)"
     owner = f.get("owner")

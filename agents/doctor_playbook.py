@@ -9,9 +9,11 @@
   delete_failed_job(ns, job)  a failed Job of a CronJob that has succeeded since (it keeps KubeJobFailed
                               firing); its last 80 log lines go into the incident first.
 
-Guards: StatefulSet pods are tier 2; restarts in protected namespaces are left to a person; rerun_cronjob and
-delete_failed_job are fine in any namespace the RBAC lets the doctor write Jobs in (job_namespaces), and a
-rerun only for the CronJobs in rerun_cronjobs; one action per target per 6 h; at most 3 actions per run;
+Guards: StatefulSet pods are tier 2 (run() refuses them unless approved); restarts in protected namespaces are
+left to a person; rerun_cronjob and delete_failed_job are fine in any namespace the RBAC lets the doctor write
+Jobs in (job_namespaces), and a rerun only for the CronJobs in rerun_cronjobs; one action per target per 6 h,
+where a pod's target is its controller owner (Deployment, DaemonSet, StatefulSet): pod A, then pod B of the
+same Deployment is the same target; at most 3 actions per run;
 every action re-reads its target right before acting and skips when it changed. A 403 or 422 is an expected
 answer (RBAC or the admission policy said no): it is recorded and the incident goes to a person.
 
@@ -83,6 +85,10 @@ def target_key(a):
     return "/".join(target(a))
 
 
+def owner_key(ns, kind, name):
+    return f"{ns}/{kind}/{name}"
+
+
 def label(a):
     return f"{a['type']}({', '.join(a['args'][k] for k in ARGS[a['type']])})"
 
@@ -98,6 +104,52 @@ class Playbook:
         self.job_ns = set(cfg.get("job_namespaces") or [])
         self.rerun_ok = set(cfg.get("rerun_cronjobs") or [])
         self.writes_off = None  # reason, when the admission canary failed: no writes this run
+        self._pods, self._owners = {}, {}
+
+    def _pod(self, ns, name):
+        """The pod, read once per run (KubeError when it cannot be read)."""
+        if (ns, name) not in self._pods:
+            self._pods[(ns, name)] = self.kube.get(f"/api/v1/namespaces/{ns}/pods/{name}")
+        return self._pods[(ns, name)]
+
+    def owner(self, ns, pod):
+        """(kind, name) of the pod's controller owner: the Deployment of its ReplicaSet, its DaemonSet or
+        StatefulSet; the ReplicaSet itself when it has no Deployment; None for other pods."""
+        if (ns, pod) in self._owners:
+            return self._owners[(ns, pod)]
+        out = None
+        try:
+            p = self._pod(ns, pod)
+        except KubeError:
+            p = None
+        for o in ((p or {}).get("metadata") or {}).get("ownerReferences") or []:
+            if o.get("controller") is not True:
+                continue
+            if o.get("kind") in ("DaemonSet", "StatefulSet"):
+                out = (o["kind"], o.get("name"))
+            elif o.get("kind") == "ReplicaSet":
+                out = ("ReplicaSet", o.get("name"))
+                try:
+                    rss = self.kube.items(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+                except KubeError:
+                    rss = []
+                for r in rss:
+                    if name_of(r) == o.get("name"):
+                        dep = [x for x in (r.get("metadata") or {}).get("ownerReferences") or [] if x.get("kind") == "Deployment"]
+                        if dep:
+                            out = ("Deployment", dep[0].get("name"))
+        self._owners[(ns, pod)] = out
+        return out
+
+    def keys(self, a):
+        """The 6-hour keys of an action: its target, and for a pod also its controller owner."""
+        out = [target_key(a)]
+        if a["type"] == "restart_pod":
+            ns, _, name = target(a)
+            o = self.owner(ns, name)
+            if o and o[1]:
+                out.append(owner_key(ns, *o))
+        return out
 
     # --- tiers -----------------------------------------------------------------------------------------
     def classify(self, a):
@@ -112,7 +164,7 @@ class Playbook:
                 return "no_permission", "重跑的 Job 名字会超过 63 个字符"
             return "tier1", ""
         try:
-            pod = self.kube.get(f"/api/v1/namespaces/{ns}/pods/{name}")
+            pod = self._pod(ns, name)
         except KubeError as e:
             return "never", f"读不到 pod（{e.code}）"
         ctl = controller(pod)
@@ -125,8 +177,8 @@ class Playbook:
         return "tier1", ""
 
     def rate_ok(self, a):
-        last = (self.state.get("acted") or {}).get(target_key(a))
-        return last is None or self.now - last >= PER_TARGET
+        acted = self.state.get("acted") or {}
+        return all(acted.get(k) is None or self.now - acted[k] >= PER_TARGET for k in self.keys(a))
 
     def budget(self):
         return PER_RUN - self.done
@@ -143,6 +195,8 @@ class Playbook:
         tier, why = self.classify(a)
         if tier in ("never", "no_permission"):
             return {**out, "forbidden": tier == "no_permission", "skipped": tier == "never", "result": why}
+        if tier == "tier2" and not approved:
+            return {**out, "skipped": True, "result": f"需要先批准，没有执行：{why}"}
         if self.budget() <= 0:
             return {**out, "skipped": True, "result": f"本轮已经执行了 {PER_RUN} 个动作，留到下一轮"}
         if not approved and not self.rate_ok(a):
@@ -152,9 +206,11 @@ class Playbook:
             if changed:
                 return {**out, "skipped": True, "result": f"目标变了，没有执行：{changed}"}
             self.done += 1
-            self.state.setdefault("acted", {})[target_key(a)] = int(self.now)
+            keys = self.keys(a)
+            for k in keys:
+                self.state.setdefault("acted", {})[k] = int(self.now)
             res = getattr(self, "_do_" + a["type"])(a)
-            return {**out, "ok": True, **res}
+            return {**out, "ok": True, "keys": keys, **res}
         except Limit as e:
             return {**out, "forbidden": True, "result": str(e)}
         except KubeError as e:
@@ -170,7 +226,7 @@ class Playbook:
     # restart_pod
     def _check_restart_pod(self, a, ev):
         ns, _, name = target(a)
-        pod = self.kube.get(f"/api/v1/namespaces/{ns}/pods/{name}")
+        pod = self.kube.get(f"/api/v1/namespaces/{ns}/pods/{name}")  # fresh: the re-check
         uid = (pod.get("metadata") or {}).get("uid")
         if ev.get("uid") and uid != ev["uid"]:
             return "pod 已经换了一个（uid 不同）"

@@ -28,7 +28,7 @@ HTTP (internal only, port 8080):
   GET  /api/internal/doctor/state                    state blob, open incidents (lease of the hourly run)
   GET  /api/internal/doctor/state?task=approvals     approved actions to execute (each handed out once)
   POST /api/internal/doctor/report                   {"run", "findings", "actions", "state"}
-  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden"}
+  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys"}
   For the dashboard (X-Agents-Token, as above):
   GET  /api/doctor                                   last run, open + last-7-day incidents, pending approvals
   POST /api/doctor/approvals/<id>/approve|reject     {"operator", "hash"} (hash required to approve)

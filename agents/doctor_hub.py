@@ -1,14 +1,19 @@
 """The hub's side of the homelab doctor (agents/doctor.py): incidents, approvals, the doctor state, Slack.
 
 Incident lifecycle: open -> fixing | awaiting_approval | needs_human -> resolved (its finding absent on 2
-consecutive runs). An incident that comes back within 6 h of being resolved is re-opened (same Slack thread);
-later it is a new incident.
+consecutive runs in which the check that produces it ran fine: a run whose check failed leaves the incident as
+it is). An incident that comes back within 6 h of being resolved is re-opened (same Slack thread); later it is
+a new incident.
 
 Approvals are bound to (incident, action JSON hash), single use, and expire 24 h after they were asked for.
 The dashboard approves by id + hash; in Slack the owner replies in the incident's thread with exactly
 `批准`, `批准 2`, `拒绝` or `忽略` (mute the incident 24 h), and only users in SLACK_ALLOWED_USERS count.
 Approved actions are picked up by the CronJob doctor-approvals (every 5 minutes, DOCTOR_TASK=approvals); the hub
-itself starts nothing in the cluster and needs no Kubernetes permission for the doctor.
+itself starts nothing in the cluster and needs no Kubernetes permission for the doctor. A dispatched approval
+without a result after 10 minutes becomes `unknown`: it may have run, so its targets count as acted (6 h) and
+the thread says so. Approval statuses: pending -> approved -> dispatched -> done | failed | unknown; also
+rejected, expired, obsolete (the incident resolved). An action is asked about again only when no approval of
+it is still pending, approved or dispatched.
 
 Slack (#agents): one thread per incident: when it opens (what, where, diagnosis or why none, what was done),
 after each action, when approval is needed, when resolved. Never raw logs; healthy runs post nothing."""
@@ -27,6 +32,12 @@ MUTE = 24 * 3600
 CLEAN_RUNS = 2
 LEASE = 900  # a doctor check run holds the hub for at most its Job deadline
 RECENT = 7 * 86400
+UNKNOWN_AFTER = 600  # a dispatched approval without /done for this long: its result is unknown
+ACTED_TTL = 6 * 3600  # the playbook's per-target limit (doctor_playbook.PER_TARGET)
+MSG_TTL = 30 * 86400
+OPEN_APPROVAL = ("pending", "approved", "dispatched")
+# findings whose check name is not the check that produces them (doctor_checks.run_all, agents/doctor.py)
+PRODUCED_BY = {"restarts": "pods", "stale_jobs": "cronjobs"}
 MAX_ATTEMPTS = 48  # Slack retries, backoff capped at 30 min: about a day before a notice counts as failed
 STATUSES = ("open", "fixing", "awaiting_approval", "needs_human", "resolved")
 
@@ -39,7 +50,7 @@ CREATE TABLE IF NOT EXISTS doctor_incidents(id INTEGER PRIMARY KEY, fp TEXT, che
 CREATE INDEX IF NOT EXISTS doctor_incidents_fp ON doctor_incidents(fp);
 CREATE TABLE IF NOT EXISTS doctor_approvals(id INTEGER PRIMARY KEY, incident_id INT, seq INT, action TEXT, hash TEXT,
     status TEXT DEFAULT 'pending', created REAL, expires REAL, decided_by TEXT, decided_ts REAL, via TEXT,
-    dispatched REAL, done_ts REAL, ok INT, result TEXT);
+    dispatched REAL, done_ts REAL, ok INT, result TEXT, keys TEXT DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS doctor_msgs(id INTEGER PRIMARY KEY, incident_id INT, ts REAL, text TEXT, posted TEXT,
     attempts INT DEFAULT 0, next_try REAL DEFAULT 0, error TEXT);
 """
@@ -63,8 +74,16 @@ def parse_reply(text):
     return ("reject", None) if m.group(3) else ("mute", None)
 
 
+MENTION = re.compile(r"<@[UW][A-Z0-9]{2,}>")
+
+
 def esc(text):
-    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """Slack mrkdwn escape. A value that is exactly a user mention (<@U…>, the bot's own: the operator of a
+    Slack decision) stays a mention; a mention inside other text is escaped like everything else."""
+    t = str(text or "")
+    if MENTION.fullmatch(t):
+        return t
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _j(s, default):
@@ -79,6 +98,9 @@ class Doctor:
     def __init__(self, store, slack=None, allowed=None, channel="", log=print):
         self.store, self.slack, self.allowed, self.channel, self.log = store, slack, allowed, channel, log
         store.c.executescript(SCHEMA)
+        cols = {r[1] for r in store.c.execute("PRAGMA table_info(doctor_approvals)")}
+        if "keys" not in cols:  # databases from before the column
+            store.c.execute("ALTER TABLE doctor_approvals ADD COLUMN keys TEXT DEFAULT '[]'")
 
     # --- helpers ---------------------------------------------------------------------------------------
     def incident(self, iid):
@@ -103,6 +125,7 @@ class Doctor:
         now = now or time.time()
         with self.store.tx():
             self.expire(now)
+            self.reconcile(now)
             if task == "approvals":
                 approved = self.store.rows("SELECT a.id, a.action, i.fp FROM doctor_approvals a JOIN doctor_incidents i ON "
                                            "i.id=a.incident_id WHERE a.status='approved' ORDER BY a.decided_ts LIMIT ?", (pb.PER_RUN,))
@@ -122,16 +145,50 @@ class Doctor:
         for a in self.store.rows("SELECT id, incident_id FROM doctor_approvals WHERE status='pending' AND expires<=?", (now,)):
             self.store.x("UPDATE doctor_approvals SET status='expired' WHERE id=?", (a["id"],))
 
+    def _acted(self, keys, ts):
+        """Record targets as acted on at ts in the doctor state (the hourly run's 6-hour limit)."""
+        st = self.store.cfg("doctor_state", {}) or {}
+        acted = st.setdefault("acted", {})
+        for k in keys:
+            acted[k] = max(int(ts), acted.get(k, 0))
+        self.store.set_cfg("doctor_state", st)
+
+    def _keys(self, a, extra=None):
+        act = pb.normalize(_j(a["action"], {}))
+        keys = [pb.target_key(act)] if act else []
+        for k in _j(a["keys"], []) + list(extra or []):
+            if isinstance(k, str) and 0 < len(k) <= 600 and k not in keys:
+                keys.append(k)
+        return keys
+
+    def reconcile(self, now):
+        """Dispatched approvals without a result after UNKNOWN_AFTER: `unknown`. The action may have run, so its
+        targets count as acted from the dispatch time; the incident and its thread say to check."""
+        for a in self.store.rows("SELECT * FROM doctor_approvals WHERE status='dispatched' AND dispatched<=?", (now - UNKNOWN_AFTER,)):
+            self.store.x("UPDATE doctor_approvals SET status='unknown', done_ts=?, result=? WHERE id=?",
+                         (now, "结果未知，请检查", a["id"]))
+            self._acted(self._keys(a), a["dispatched"] or now)
+            act = _j(a["action"], {})
+            d = {"action": act, "ok": False, "unknown": True, "result": "结果未知，请检查", "ts": now, "approval_id": a["id"]}
+            self._push(a["incident_id"], "actions", [self._action_entry(d, now)])
+            self.say(a["incident_id"], "（已批准）" + self._action_text(d))
+
+    def prune(self, now):
+        """Slack lines older than MSG_TTL go, once they are posted (or failed for good): an unsent line never."""
+        self.store.x("DELETE FROM doctor_msgs WHERE ts<? AND posted IS NOT NULL", (now - MSG_TTL,))
+
     def report(self, body, now=None):
         now = now or time.time()
         findings = [f for f in body.get("findings") or [] if isinstance(f, dict) and isinstance(f.get("fp"), str)]
+        run = body.get("run") if isinstance(body.get("run"), dict) else {}
         seen = set()
         with self.store.tx():
+            self.reconcile(now)
             for f in findings:
                 seen.add(self._finding(f, now))
             for inc in self.store.rows("SELECT * FROM doctor_incidents WHERE status!='resolved'"):
-                if inc["id"] in seen:
-                    continue
+                if inc["id"] in seen or not self._check_ran(inc, run):
+                    continue  # still there, or its check did not run fine this time: nothing is known
                 n = (inc["clean_runs"] or 0) + 1
                 if n >= CLEAN_RUNS:
                     self.store.x("UPDATE doctor_incidents SET status='resolved', resolved=?, updated=?, clean_runs=? WHERE id=?",
@@ -141,7 +198,6 @@ class Doctor:
                     self.say(inc["id"], f"✅ 已恢复：连续 {n} 次巡检都正常。{esc(inc['summary'])}")
                 else:
                     self.store.x("UPDATE doctor_incidents SET clean_runs=? WHERE id=?", (n, inc["id"]))
-            run = body.get("run") if isinstance(body.get("run"), dict) else {}
             self.store.set_cfg("doctor_last_run", {**run, "received": now,
                                                    "open": self.store.one("SELECT COUNT(*) n FROM doctor_incidents WHERE status!='resolved'")["n"]})
             if isinstance(body.get("state"), dict):
@@ -149,10 +205,24 @@ class Doctor:
                 # approved actions run in the other CronJob meanwhile: keep the newest per-target times of both
                 acted = {**((self.store.cfg("doctor_state", {}) or {}).get("acted") or {})}
                 for k, v in (st.get("acted") or {}).items():
-                    acted[k] = max(v, acted.get(k, 0))
+                    if isinstance(v, (int, float)):
+                        acted[k] = max(v, acted.get(k, 0))
+                acted = {k: v for k, v in acted.items() if now - v < ACTED_TTL}  # older than the 6-hour limit: gone
                 self.store.set_cfg("doctor_state", {**st, "acted": acted})
+            self.prune(now)
             self.store.set_cfg("doctor_lease", 0)
         return {"ok": True, "incidents": len(seen)}
+
+    @staticmethod
+    def _check_ran(inc, run):
+        """Whether the check that produces this incident's finding ran fine in the run ("ok" in run.checks)."""
+        checks = run.get("checks") if isinstance(run.get("checks"), dict) else {}
+        name = inc["check_name"] or ""
+        if name == "doctor_canary":
+            return run.get("canary") == "ok"
+        if name == "check_error":  # the check that failed is the incident's target
+            name = inc["name"] or ""
+        return checks.get(PRODUCED_BY.get(name, name)) == "ok"
 
     def _finding(self, f, now):
         plan = f.get("plan") if isinstance(f.get("plan"), dict) else {}
@@ -202,29 +272,36 @@ class Doctor:
                 self.say(iid, self._action_text(d))
             if plan.get("fix_failed"):
                 self.say(iid, "⚠️ 自动修复之后问题还在，交给人处理。" + self._diag_text(inc, plan) + self._steps_text(inc))
-        self._ask(iid, plan.get("proposals") or [], now)
+        self._ask(iid, plan.get("proposals") or [], now, plan.get("keys"))
         return iid
 
     def _action_entry(self, d, now):
         a = pb.normalize(d.get("action"))
-        return {"ts": int(d.get("ts") or now), "label": pb.label(a) if a else "?", "ok": bool(d.get("ok")),
-                "skipped": bool(d.get("skipped")), "forbidden": bool(d.get("forbidden")), "result": str(d.get("result", ""))[:300],
-                "approval_id": d.get("approval_id")}
+        e = {"ts": int(d.get("ts") or now), "label": pb.label(a) if a else "?", "ok": bool(d.get("ok")),
+             "skipped": bool(d.get("skipped")), "forbidden": bool(d.get("forbidden")), "result": str(d.get("result", ""))[:300],
+             "approval_id": d.get("approval_id")}
+        if d.get("unknown"):
+            e["unknown"] = True
+        return e
 
-    def _ask(self, iid, proposals, now):
-        """New approvals for actions not asked about in the last 24 h; one Slack message listing them."""
+    def _ask(self, iid, proposals, now, keys=None):
+        """New approvals for actions that have none still open (pending, approved or dispatched): after one was
+        done, failed, rejected, expired, obsolete or unknown, the same action is asked about again. One Slack
+        message lists them. keys: {target_key: [6-hour keys]} from the doctor (a pod's controller owner)."""
+        keys = keys if isinstance(keys, dict) else {}
         new = []
         for raw in proposals:
             a = pb.normalize(raw)
             if a is None:
                 continue
             h = action_hash(a)
-            if self.store.one("SELECT id FROM doctor_approvals WHERE incident_id=? AND hash=? AND created>?",
-                              (iid, h, now - APPROVAL_TTL)):
+            if self.store.one(f"SELECT id FROM doctor_approvals WHERE incident_id=? AND hash=? AND status IN ({','.join('?' * len(OPEN_APPROVAL))})",
+                              (iid, h, *OPEN_APPROVAL)):
                 continue
+            ks = [k for k in keys.get(pb.target_key(a)) or [] if isinstance(k, str)][:4]
             seq = (self.store.one("SELECT MAX(seq) m FROM doctor_approvals WHERE incident_id=?", (iid,))["m"] or 0) + 1
-            self.store.x("INSERT INTO doctor_approvals(incident_id,seq,action,hash,created,expires) VALUES(?,?,?,?,?,?)",
-                         (iid, seq, json.dumps(a, sort_keys=True), h, now, now + APPROVAL_TTL))
+            self.store.x("INSERT INTO doctor_approvals(incident_id,seq,action,hash,created,expires,keys) VALUES(?,?,?,?,?,?,?)",
+                         (iid, seq, json.dumps(a, sort_keys=True), h, now, now + APPROVAL_TTL, json.dumps(ks)))
             new.append((seq, a))
         if new:
             lines = "\n".join(f"{seq}. `{esc(pb.label(a))}`" for seq, a in new)
@@ -245,7 +322,7 @@ class Doctor:
 
     def _action_text(self, d):
         a = pb.normalize(d.get("action"))
-        mark = "✅" if d.get("ok") else ("⏭️" if d.get("skipped") else "⛔" if d.get("forbidden") else "❌")
+        mark = "✅" if d.get("ok") else ("❓" if d.get("unknown") else "⏭️" if d.get("skipped") else "⛔" if d.get("forbidden") else "❌")
         return f"{mark} `{esc(pb.label(a) if a else '?')}`：{esc(d.get('result', ''))}"
 
     def _open_text(self, inc, plan, done, reopen):
@@ -263,6 +340,7 @@ class Doctor:
         now = now or time.time()
         with self.store.tx():
             self.expire(now)
+            self.reconcile(now)
             a = self.store.one("SELECT * FROM doctor_approvals WHERE id=?", (aid,))
             if not a:
                 return 404, {"ok": False, "error": "没有这个审批"}
@@ -287,17 +365,17 @@ class Doctor:
         now = now or time.time()
         with self.store.tx():
             a = self.store.one("SELECT * FROM doctor_approvals WHERE id=?", (aid,))
-            if not a or a["status"] != "dispatched":
+            # unknown: the result came after the 10 minutes; it is still the real one
+            if not a or a["status"] not in ("dispatched", "unknown"):
                 return 409, {"ok": False, "error": "not dispatched"}
             ok = body.get("ok") is True
             result = str(body.get("result") or "")[:300]
             self.store.x("UPDATE doctor_approvals SET status=?, done_ts=?, ok=?, result=? WHERE id=?",
                          ("done" if ok else "failed", now, int(ok), result, aid))
             act = _j(a["action"], {})
-            if ok and pb.normalize(act):  # the hourly run must not act on the same target within 6 h
-                st = self.store.cfg("doctor_state", {}) or {}
-                st.setdefault("acted", {})[pb.target_key(pb.normalize(act))] = int(now)
-                self.store.set_cfg("doctor_state", st)
+            if ok and pb.normalize(act):  # the hourly run must not act on the same target (or its owner) within 6 h
+                extra = body.get("keys") if isinstance(body.get("keys"), list) else []
+                self._acted(self._keys(a, extra[:4]), now)
             d = {"action": act, "ok": ok, "result": result, "forbidden": body.get("forbidden") is True, "ts": now, "approval_id": aid}
             self._push(a["incident_id"], "actions", [self._action_entry(d, now)])
             if body.get("forbidden") is True:
@@ -349,6 +427,8 @@ class Doctor:
     # --- loop ------------------------------------------------------------------------------------------
     def tick(self, now=None):
         now = now or time.time()
+        with self.store.tx():
+            self.reconcile(now)
         if self.slack and self.channel:
             self.post(now)
 
@@ -393,6 +473,7 @@ class Doctor:
         now = now or time.time()
         with self.store.tx():
             self.expire(now)
+            self.reconcile(now)
         open_ = [self._public(i) for i in self.store.rows(
             "SELECT * FROM doctor_incidents WHERE status!='resolved' ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END, opened DESC")]
         recent = [self._public(i) for i in self.store.rows(
