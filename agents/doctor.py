@@ -260,7 +260,7 @@ def main():
         print("doctor: BUG: writes in report mode:", kube.writes, file=sys.stderr)
         return 2
     print(f"doctor ({mode}): {len(findings)} finding(s), {len(actions)} action(s), checks "
-          f"{sum(1 for v in s['checks'].values() if v == 'ok')}/{len(s['checks'])} ok")
+          f"{sum(1 for v in s['checks'].values() if v == 'ok')}/{len(s['checks'])} ok, canary {s['canary']}, writes {s['writes']}")
     for f in findings:
         print(f"  [{f['severity']}] {f['check']} {f['target']['ns']}/{f['target']['name']}: {f['plan']['status']}")
     return 0
