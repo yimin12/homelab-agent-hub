@@ -24,6 +24,15 @@ HTTP (internal only, port 8080):
   GET  /api/internal/overview                        active tasks with recent steps (watchdog input)
   POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog
 
+  For the doctor CronJob (header X-Doctor-Token = DOCTOR_TOKEN; agents/doctor.py, agents/doctor_hub.py):
+  GET  /api/internal/doctor/state                    state blob, open incidents (lease of the hourly run)
+  GET  /api/internal/doctor/state?task=approvals     approved actions to execute (each handed out once)
+  POST /api/internal/doctor/report                   {"run", "findings", "actions", "state"}
+  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys"}
+  For the dashboard (X-Agents-Token, as above):
+  GET  /api/doctor                                   last run, open + last-7-day incidents, pending approvals
+  POST /api/doctor/approvals/<id>/approve|reject     {"operator", "hash"} (hash required to approve)
+
   For the Mac executor (header X-Executor-Token = EXECUTOR_TOKEN; the only paths the internal gateway
   forwards, from agents.dev.example.com):
   POST /api/executor/heartbeat                       {"name", "capabilities", "version"}
@@ -48,7 +57,7 @@ import time
 import traceback
 import urllib.parse
 
-from . import advisor, benefits, capabilities, channels, execq, github, launcher as launchers, router, spend
+from . import advisor, benefits, capabilities, channels, doctor_hub, execq, github, launcher as launchers, router, spend
 from .llm import FatalLLMError
 from .safety import same, task_token
 from .store import FINAL, STATES, Store
@@ -57,6 +66,8 @@ DATA = os.environ.get("DATA_DIR", "/data")
 DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
 WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
+DOCTOR_TOKEN = os.environ.get("DOCTOR_TOKEN", "")  # the doctor CronJob (agents/doctor.py); unset = doctor routes closed
+DOCTOR_CHANNEL = os.environ.get("DOCTOR_SLACK_CHANNEL", "") or os.environ.get("SLACK_NOTIFY_CHANNEL", "")  # #agents
 EXECUTOR_TOKEN = os.environ.get("EXECUTOR_TOKEN", "")
 FORGEJO_TOKEN = os.environ.get("FORGEJO_TOKEN", "")  # D6, bot user agents-bot on git.dev.example.com
 SPECULATIVE_MODE = os.environ.get("SPECULATIVE_MODE", "observe")  # off | observe | on
@@ -85,6 +96,7 @@ class Hub:
         self.benefits = None  # benefits.Reminders when configured (build())
         self.spend = None  # spend.SpendAlerts when configured (build())
         self.advisor = None  # advisor.SpendAdvisor when configured (build())
+        self.doctor = None  # doctor_hub.Doctor (build())
         # A hub that died mid-round left its batch claimed; nobody else will ever finish it.
         n = router.release(store)
         if n:
@@ -113,7 +125,7 @@ class Hub:
         for step in (lambda: launchers.reconcile(self.store, self.launcher), lambda: execq.reap(self.store),
                      self.poll_github, self.post_slack if self.slack else None,
                      self.benefits.tick if self.benefits else None, self.spend.tick if self.spend else None,
-                     self.advisor.tick if self.advisor else None):
+                     self.advisor.tick if self.advisor else None, self.doctor.tick if self.doctor else None):
             if step is None:
                 continue
             try:
@@ -214,6 +226,14 @@ class Hub:
         """A Slack message. Slack may deliver the same message more than once (retries when our ack was
         late, reconnects); (channel, ts) identifies it, so later copies are dropped."""
         from .slack import dedupe_key
+        if self.doctor and self.doctor.is_reply(meta, text):
+            # 批准 / 拒绝 / 忽略 in a doctor incident's thread: the doctor's, never the Router's. It checks the
+            # allowlist itself (an unset list allows nobody here).
+            with self.store.tx():
+                fresh = self.store.first_seen(dedupe_key(meta))
+            if fresh:
+                self.doctor.slack_command(meta, text)
+            return None
         with self.store.tx():  # the seen-mark and the event commit together, or neither does
             if not self.store.first_seen(dedupe_key(meta)):
                 log("slack: duplicate dropped", f"(retry {meta.get('retry_attempt', 0)})")
@@ -367,6 +387,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def public(self, method, p):
         s = HUB.store
         user = (self.headers.get("X-Agents-User") or "dashboard")[:64]
+        if p and p[0] == "doctor":
+            return self.doctor_public(method, p[1:])
         if method == "POST" and p == ["messages"]:
             text = (self.body().get("text") or "").strip()[:8000]
             if not text:
@@ -405,6 +427,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, HUB.snapshot()["outbox"])
         if p == ["stream"]:
             return self.stream()
+        return self.send(404, {"error": "not found"})
+
+    def doctor_public(self, method, p):
+        d = HUB.doctor
+        if method == "GET" and p == []:
+            return self.send(200, d.view())
+        if method == "POST" and len(p) == 3 and p[0] == "approvals" and _id(p[1]) is not None and p[2] in ("approve", "reject"):
+            b = self.body()
+            op = b.get("operator")
+            if not isinstance(op, str) or not op.strip():
+                return self.send(400, {"ok": False, "error": "operator required"})
+            code, out = d.decide(int(p[1]), p[2], op.strip()[:64], via="dashboard", hash_=b.get("hash"))
+            return self.send(code, out)
         return self.send(404, {"error": "not found"})
 
     def stream(self):
@@ -473,6 +508,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Watchdog routes need the watchdog token; task routes need the token of exactly that task, so a
         worker that leaks its token (prompt injection) can only touch its own task."""
         s = HUB.store
+        if p and p[0] == "doctor":
+            if not self._tok("X-Doctor-Token", DOCTOR_TOKEN):
+                return self.send(401, {"error": "unauthorized"})
+            return self.doctor_internal(method, p[1:])
         if p in (["overview"], ["escalations"]):
             if not self._tok("X-Watchdog-Token", WATCHDOG_TOKEN):
                 return self.send(401, {"error": "unauthorized"})
@@ -544,6 +583,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send(404, {"error": "not found"})
 
 
+    def doctor_internal(self, method, p):
+        d = HUB.doctor
+        if method == "GET" and p == ["state"]:
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.send(200, d.state_for_doctor(task="approvals" if q.get("task") == ["approvals"] else "check"))
+        if method == "POST" and p == ["report"]:
+            return self.send(200, d.report(self.body()))
+        if method == "POST" and len(p) == 3 and p[0] == "approvals" and _id(p[1]) is not None and p[2] == "done":
+            code, out = d.approval_done(int(p[1]), self.body())
+            return self.send(code, out)
+        return self.send(404, {"error": "not found"})
+
+
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -570,6 +622,7 @@ def build(store_path=None, launcher=None, llm=None):
     HUB.benefits = benefits.Reminders.from_env(store, slack, allowed, log=log)
     HUB.spend = spend.SpendAlerts.from_env(store, slack, allowed, log=log)
     HUB.advisor = advisor.SpendAdvisor.from_env(store, slack, log=log)
+    HUB.doctor = doctor_hub.Doctor(store, slack, allowed, DOCTOR_CHANNEL, log=log)
     handlers = [h.interactive for h in (HUB.benefits, HUB.spend) if h]
     if handlers:
         # Each handler returns None for a button that is not its own.

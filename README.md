@@ -28,6 +28,42 @@ the homelab k3s cluster. Deployment, RBAC, network policies and secrets live in 
 | D10 watchdog outside the system, report only | `agents/watchdog.py`, `deploy/watchdog.yaml` |
 | D11 third-party text tagged `<untrusted>`, worker isolation by pod, not by regex | `worker.untrusted`, `launcher.render_job` |
 
+## Homelab doctor (巡检)
+
+`agents/doctor.py` with `doctor_checks.py`, `doctor_playbook.py`, `doctor_diag.py` (in the CronJobs) and
+`doctor_hub.py` (in the hub). Two CronJobs in `deploy/doctor.yaml`, ServiceAccount `agents-doctor` (RBAC, network
+policy, admission policies and `internal/DOCTOR_TOKEN` live in the homelab repo):
+
+- `doctor` (`DOCTOR_TASK=check`, `7 * * * *`): nodes (the ephemeral desktop `ubuntu-5090` is only a note, and
+  while it is off or gone, so are its pods, Pending pods and workloads that can only be scheduled there, and the
+  ready-replica shortfall they cause), pods
+  (Failed/Unknown, CrashLoopBackOff/ImagePullBackOff/ErrImagePull/CreateContainerConfigError, Pending or not Ready
+  > 10 min, restart spikes of +3 since the last run), Deployments/StatefulSets/DaemonSets short of ready > 15 min,
+  CronJobs whose last Job failed and stale failed Jobs, Argo CD apps not Synced/Healthy > 15 min, certificates not
+  Ready or expiring within 14 days, Alertmanager (minus Watchdog, InfoInhibitor and the Kube* alerts a check
+  covers for the same object; rollout-stuck, generation-mismatch, KubeDaemonSetMisScheduled and
+  KubeJobNotCompleted always pass, KubeJobFailed only for Jobs of no CronJob), sealed Vault pods and the HTTP probes of ConfigMap `doctor-config`. A broken check is a finding itself.
+- `doctor-approvals` (`DOCTOR_TASK=approvals`, every 5 minutes): runs what the owner approved, nothing else.
+
+Tier 1 (only with `DOCTOR_MODE=fix`; shipped as `report`): `restart_pod` (ReplicaSet/DaemonSet pods),
+`rerun_cronjob` (allowlisted CronJobs, Job `<cronjob>-dr-<ts>` exactly from the jobTemplate), `delete_failed_job`
+(only after a newer success; its last 80 log lines are saved in the incident first). StatefulSet pods need
+approval; restarts in protected namespaces and anything RBAC or admission refuses (403/422) go to a person.
+One action per target per 6 h (a pod's target is its Deployment, DaemonSet or StatefulSet), three per run,
+every target re-read right before acting. A run has 900 s: no new Claude call after 540 s, the report is sent by
+840 s; whatever fails after the state is read, the report still goes out with the state and the error, and the
+Job exits non-zero. Each run starts with a
+dry-run canary Job the admission policy must refuse; otherwise nothing is written and a critical finding says so.
+
+Incidents without a tier-1 fix (or still there after it) are diagnosed by Claude (sonnet, no tools, inputs
+scrubbed of secrets and wrapped in `<untrusted>`; one call per incident per 12 h, 8 a day). Its actions are
+kept only when typed and aimed at the incident's target or owner, and always need approval. The hub keeps the
+incidents (open → fixing / awaiting_approval / needs_human → resolved after 2 clean runs of the check that
+found it; a run where that check failed does not count), asks again for an action once its last approval is
+closed, marks an approval dispatched 10 min without a result as `unknown` (its target counts as acted), posts one Slack thread
+per incident in #agents, and takes `批准`, `批准 N`, `拒绝`, `忽略` as exact replies in that thread from
+`SLACK_ALLOWED_USERS` only. The dashboard's 基础设施 → 巡检 tab reads `GET /api/doctor` and approves by id + hash.
+
 ## Who can talk to it (Slack)
 
 - `SLACK_ALLOWED_USERS` in `deploy/config.yaml` (ConfigMap `agents-config`): comma-separated Slack user ids.

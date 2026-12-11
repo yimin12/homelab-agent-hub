@@ -21,3 +21,31 @@ data:
   # channel id for both, e.g. #benefits. Empty = off. Also needs Secret agents/financial-brain-service
   # (FB_SERVICE_TOKEN) and the bot in the channel. SLACK_SPEND_CHANNEL, if set, moves the spend messages elsewhere.
   SLACK_BENEFITS_CHANNEL: "C0EXAMPLE2B"
+---
+# Homelab doctor settings (agents/doctor_checks.py load_config), mounted into the doctor's pod as
+# /etc/doctor/doctor.json. protected_namespaces: tier-1 actions there need approval (except rerunning a
+# CronJob or deleting a stale failed Job). job_namespaces: where the doctor's RBAC lets it create/delete Jobs
+# (elsewhere a rerun/cleanup is handed to a person). rerun_cronjobs: the only CronJobs it may rerun (the admission
+# policy enforces the same list: change both together). probes: HTTP status checks (no DNS probes: the ambient
+# mesh captures port 53, so a probe from the pod would not test AdGuard).
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: doctor-config}
+data:
+  doctor.json: |
+    {
+      "protected_namespaces": ["vault", "kube-system", "istio-system", "istio-ingress", "metallb-system",
+                               "cert-manager", "argocd", "dns", "forgejo", "authentik", "vaultwarden"],
+      "job_namespaces": ["agents", "authentik", "forgejo", "immich", "paperless", "renovate", "vault", "vaultwarden"],
+      "rerun_cronjobs": ["agents/watchdog", "authentik/authentik-backup", "forgejo/forgejo-backup", "immich/second-copy",
+                         "paperless/db-dump", "paperless/second-copy", "renovate/renovate", "vault/vault-backup",
+                         "vaultwarden/vaultwarden-backup"],
+      "probes": {
+        "http": [
+          {"url": "https://whoami.example.com", "expect": 200},
+          {"url": "https://vault.dev.example.com/v1/sys/health", "expect": 200},
+          {"url": "https://home.dev.example.com/healthz", "expect": 200},
+          {"url": "https://git.dev.example.com/api/healthz", "expect": 200}
+        ]
+      }
+    }

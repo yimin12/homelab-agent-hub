@@ -1,0 +1,106 @@
+# Homelab doctor (agents/doctor.py). CronJob doctor (DOCTOR_TASK=check, hourly): checks nodes, pods, workloads,
+# CronJobs, Argo CD, certificates, Alertmanager, Vault and the HTTP probes, runs the tier-1 playbook (DOCTOR_MODE=fix
+# only) and reports to the hub, which keeps the incidents and talks to Slack #agents. CronJob doctor-approvals
+# (DOCTOR_TASK=approvals, every 5 minutes): runs the actions the owner approved; no checks, no model. Both start
+# with a dry-run canary that the admission policy must refuse, else they write nothing. ServiceAccount agents-doctor, its RBAC, network
+# policy and Secret internal/DOCTOR_TOKEN live in the homelab repo (k3s/platform/85-agents.yaml).
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: doctor}
+spec:
+  schedule: "7 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        metadata: {labels: {app: agents-doctor}}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: agents-doctor
+          automountServiceAccountToken: true  # it reads the cluster through the API server (no kubectl)
+          enableServiceLinks: false
+          imagePullSecrets: [{name: forgejo-registry}, {name: ghcr-pull}]
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+          nodeSelector: {kubernetes.io/arch: amd64}
+          containers:
+            - name: doctor
+              image: ghcr.io/yimin12/homelab-agents
+              command: [python3, -m, agents.doctor]
+              env:
+                - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
+                - {name: DOCTOR_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_TOKEN}}}
+                - {name: CLAUDE_CODE_OAUTH_TOKEN, valueFrom: {secretKeyRef: {name: claude, key: CLAUDE_CODE_OAUTH_TOKEN}}}
+                - {name: ALERTMANAGER_URL, value: "http://kps-alertmanager.monitoring.svc:9093"}
+                # report = never writes to the cluster; fix = tier-1 actions allowed. Flip after the first live runs.
+                - {name: DOCTOR_MODE, value: report}
+                - {name: DOCTOR_CONFIG, value: /etc/doctor/doctor.json}
+                - {name: DOCTOR_TASK, value: check}
+                - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # the canary reuses this pod's image
+                - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              volumeMounts:
+                - {name: home, mountPath: /home/agent}
+                - {name: tmp, mountPath: /tmp}
+                - {name: config, mountPath: /etc/doctor, readOnly: true}
+          volumes:
+            - {name: home, emptyDir: {sizeLimit: 128Mi}}
+            - {name: tmp, emptyDir: {sizeLimit: 128Mi}}
+            # Mounted by the kubelet: the doctor's ServiceAccount itself has no access to ConfigMaps.
+            - {name: config, configMap: {name: doctor-config}}
+---
+# Approved actions (Slack 批准 or the dashboard), picked up within 5 minutes. No model token, no Alertmanager.
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: doctor-approvals}
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata: {labels: {app: agents-doctor}}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: agents-doctor
+          automountServiceAccountToken: true  # it reads the cluster through the API server (no kubectl)
+          enableServiceLinks: false
+          imagePullSecrets: [{name: forgejo-registry}, {name: ghcr-pull}]
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+          nodeSelector: {kubernetes.io/arch: amd64}
+          containers:
+            - name: doctor
+              image: ghcr.io/yimin12/homelab-agents
+              command: [python3, -m, agents.doctor]
+              env:
+                - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
+                - {name: DOCTOR_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_TOKEN}}}
+                # Same mode as doctor: report = approved actions are not executed (each says so).
+                - {name: DOCTOR_MODE, value: report}
+                - {name: DOCTOR_CONFIG, value: /etc/doctor/doctor.json}
+                - {name: DOCTOR_TASK, value: approvals}
+                - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # the canary reuses this pod's image
+                - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+              securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              volumeMounts:
+                - {name: home, mountPath: /home/agent}
+                - {name: tmp, mountPath: /tmp}
+                - {name: config, mountPath: /etc/doctor, readOnly: true}
+          volumes:
+            - {name: home, emptyDir: {sizeLimit: 128Mi}}
+            - {name: tmp, emptyDir: {sizeLimit: 128Mi}}
+            # Mounted by the kubelet: the doctor's ServiceAccount itself has no access to ConfigMaps.
+            - {name: config, configMap: {name: doctor-config}}
