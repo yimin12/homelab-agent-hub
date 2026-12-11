@@ -1390,13 +1390,24 @@ class Fix5ReopenAsksAgain(unittest.TestCase):
             self.store.x("UPDATE doctor_approvals SET status=?, dispatched=? WHERE id=?", (status, NOW + 50, aid["id"]))
             rep(NOW + 60)
             self.assertEqual(len(self.statuses()), 1, status)
-        for i, status in enumerate(("done", "failed", "rejected", "expired")):
+        for i, status in enumerate(("done", "failed", "expired")):
             last = self.store.one("SELECT MAX(id) m FROM doctor_approvals")["m"]
             self.store.x("UPDATE doctor_approvals SET status=? WHERE id=?", (status, last))
             rep(NOW + 120 + i)
             self.assertEqual(self.statuses()[-1], "pending", status)
             self.assertEqual(len(self.statuses()), i + 2)
 
+
+    def test_rejected_action_is_not_asked_again_for_24h(self):
+        rep = lambda t: self.d.report({"run": {"checks": {"pods": "ok"}}, "findings": [F(status="awaiting_approval", proposals=[ACT])]}, t)
+        rep(NOW)
+        a = self.d.view(NOW)["approvals"][0]
+        self.d.decide(a["id"], "reject", "alice", now=NOW + 60)
+        for t in (NOW + 3600, NOW + 23 * 3600):
+            rep(t)
+            self.assertEqual(self.statuses(), ["rejected"], t - NOW)
+        rep(NOW + 60 + 24 * 3600 + 1)
+        self.assertEqual(self.statuses(), ["rejected", "pending"])
 
 class Fix6UnknownResults(unittest.TestCase):
     def setUp(self):

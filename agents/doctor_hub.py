@@ -28,6 +28,7 @@ from . import doctor_playbook as pb
 NS = os.environ.get("AGENTS_NAMESPACE", "agents")
 REOPEN_WITHIN = 6 * 3600
 APPROVAL_TTL = 24 * 3600
+REJECT_QUIET = 24 * 3600  # a rejected action is not asked about again for this long (user, 2026-12-11)
 MUTE = 24 * 3600
 CLEAN_RUNS = 2
 LEASE = 900  # a doctor check run holds the hub for at most its Job deadline
@@ -286,7 +287,8 @@ class Doctor:
 
     def _ask(self, iid, proposals, now, keys=None):
         """New approvals for actions that have none still open (pending, approved or dispatched): after one was
-        done, failed, rejected, expired, obsolete or unknown, the same action is asked about again. One Slack
+        done, failed, expired, obsolete or unknown, the same action is asked about again; after a rejection, only
+        once REJECT_QUIET has passed (so a 拒绝 is not met by the same question every hour). One Slack
         message lists them. keys: {target_key: [6-hour keys]} from the doctor (a pod's controller owner)."""
         keys = keys if isinstance(keys, dict) else {}
         new = []
@@ -297,6 +299,9 @@ class Doctor:
             h = action_hash(a)
             if self.store.one(f"SELECT id FROM doctor_approvals WHERE incident_id=? AND hash=? AND status IN ({','.join('?' * len(OPEN_APPROVAL))})",
                               (iid, h, *OPEN_APPROVAL)):
+                continue
+            if self.store.one("SELECT id FROM doctor_approvals WHERE incident_id=? AND hash=? AND status='rejected' "
+                              "AND COALESCE(decided_ts, created) > ?", (iid, h, now - REJECT_QUIET)):
                 continue
             ks = [k for k in keys.get(pb.target_key(a)) or [] if isinstance(k, str)][:4]
             seq = (self.store.one("SELECT MAX(seq) m FROM doctor_approvals WHERE incident_id=?", (iid,))["m"] or 0) + 1
