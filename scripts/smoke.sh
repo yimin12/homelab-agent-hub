@@ -22,8 +22,11 @@ api() { curl -sf -H "X-Agents-Token: smoke-dash" "http://127.0.0.1:$port/api/$1"
 curl -sf -X POST -H "X-Agents-Token: smoke-dash" -H "X-Agents-User: tester" -H "Content-Type: application/json" \
   -d '{"text":"请做一个冒烟测试"}' "http://127.0.0.1:$port/api/messages" >/dev/null
 # The Mac is "offline": the job must be queued and wait.
-for _ in $(seq 60); do api snapshot | grep -q '"status": "queued"' && break; sleep 0.5; done
-api snapshot | python3 -c 'import json,sys; j=json.load(sys.stdin)["exec_jobs"]; assert j and j[0]["status"]=="queued", j'
+# Wait for the exec job itself: a task also turns "queued" first, and a grep for that line let the check
+# below run before the job existed (CI run 45, 2026-12-11).
+queued_job='import json,sys; j=json.load(sys.stdin)["exec_jobs"]; assert j and j[0]["status"]=="queued", j'
+for _ in $(seq 60); do api snapshot | python3 -c "$queued_job" 2>/dev/null && break; sleep 0.5; done
+api snapshot | python3 -c "$queued_job"
 AGENTS_HUB=http://127.0.0.1:$port OBSIDIAN_ROOT=$tmp/vaults EXECUTOR_STATE=$tmp/executor \
   python3 mac-executor/executor.py >"$tmp/executor.log" 2>&1 &
 epid=$!; disown "$epid"
