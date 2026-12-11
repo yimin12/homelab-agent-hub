@@ -35,8 +35,8 @@ spec:
                 - {name: DOCTOR_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_TOKEN}}}
                 - {name: CLAUDE_CODE_OAUTH_TOKEN, valueFrom: {secretKeyRef: {name: claude, key: CLAUDE_CODE_OAUTH_TOKEN}}}
                 - {name: ALERTMANAGER_URL, value: "http://kps-alertmanager.monitoring.svc:9093"}
-                # report = never writes to the cluster; fix = tier-1 actions allowed. Flip after the first live runs.
-                - {name: DOCTOR_MODE, value: report}
+                # report = never writes to the cluster; fix = tier-1 actions allowed. fix since 2026-12-11 (first report run: no false positives).
+                - {name: DOCTOR_MODE, value: fix}
                 - {name: DOCTOR_CONFIG, value: /etc/doctor/doctor.json}
                 - {name: DOCTOR_TASK, value: check}
                 - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # the canary reuses this pod's image
@@ -86,7 +86,7 @@ spec:
                 - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
                 - {name: DOCTOR_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_TOKEN}}}
                 # Same mode as doctor: report = approved actions are not executed (each says so).
-                - {name: DOCTOR_MODE, value: report}
+                - {name: DOCTOR_MODE, value: fix}
                 - {name: DOCTOR_CONFIG, value: /etc/doctor/doctor.json}
                 - {name: DOCTOR_TASK, value: approvals}
                 - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}  # the canary reuses this pod's image

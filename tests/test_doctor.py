@@ -1409,6 +1409,49 @@ class Fix5ReopenAsksAgain(unittest.TestCase):
         rep(NOW + 60 + 24 * 3600 + 1)
         self.assertEqual(self.statuses(), ["rejected", "pending"])
 
+
+class QuietRoutine(unittest.TestCase):
+    """Stale failed Jobs: dashboard only, Slack only when the cleanup fails or a person is needed."""
+    def setUp(self):
+        self.store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
+        self.d = doctor_hub.Doctor(self.store, None, {"U1"}, "C1", log=lambda *a: None)
+
+    def msgs(self):
+        return [m["text"] for m in self.store.rows("SELECT text FROM doctor_msgs ORDER BY id")]
+
+    def stale(self, **plan):
+        f = F("fpS", **plan)
+        f["check"] = "stale_jobs"
+        f["target"] = {"ns": "vault", "kind": "Job", "name": "vault-backup-1"}
+        f["summary"] = "stale failed Job"
+        return f
+
+    def run_(self, findings, t, checks=("cronjobs",)):  # stale_jobs incidents come from the cronjobs check
+        self.d.report({"run": {"checks": {c: "ok" for c in checks}}, "findings": findings}, t)
+
+    def test_open_fix_and_resolve_post_nothing(self):
+        ok = {"action": {"type": "delete_failed_job", "args": {"ns": "vault", "job": "vault-backup-1"}}, "ok": True, "result": "deleted"}
+        self.run_([self.stale()], NOW)
+        self.run_([self.stale(status="fixing", done=[ok])], NOW + 3600)
+        self.run_([], NOW + 7200)
+        self.run_([], NOW + 10800)
+        self.assertEqual(self.msgs(), [])
+        self.assertEqual(self.store.one("SELECT status FROM doctor_incidents WHERE fp='fpS'")["status"], "resolved")
+
+    def test_failed_cleanup_posts_with_context(self):
+        bad = {"action": {"type": "delete_failed_job", "args": {"ns": "vault", "job": "vault-backup-1"}}, "ok": False,
+               "forbidden": True, "result": "403"}
+        self.run_([self.stale()], NOW)
+        self.run_([self.stale(status="needs_human", done=[bad])], NOW + 3600)
+        m = self.msgs()
+        self.assertEqual(len(m), 1)
+        self.assertIn("stale failed Job", m[0])
+        self.assertIn("403", m[0])
+
+    def test_other_checks_still_post(self):
+        self.d.report({"run": {"checks": {"pods": "ok"}}, "findings": [F()]}, NOW)
+        self.assertEqual(len(self.msgs()), 1)
+
 class Fix6UnknownResults(unittest.TestCase):
     def setUp(self):
         self.store = Store(os.path.join(tempfile.mkdtemp(), "d.db"))
