@@ -10,7 +10,7 @@ import sys
 import time
 import urllib.request
 
-MODELS = {"router": "haiku", "watchdog": "haiku", "worker": "sonnet"}
+MODELS = {"router": "haiku", "watchdog": "haiku", "worker": "sonnet", "doctor": "sonnet"}
 BIN = os.environ.get("CLAUDE_BIN", "claude")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "").rstrip("/")
 LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen3.5")
