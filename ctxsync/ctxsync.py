@@ -207,6 +207,8 @@ def apply_op(op, files):
     abspath = os.path.join(HOME, path[2:])
     if not under_home(abspath if os.path.exists(abspath) else os.path.dirname(abspath)):
         return "failed", "path leaves the home folder"
+    if model.repo_managed(rel(os.path.realpath(abspath))):  # the server marks these read-only; a queued op too
+        return "failed", "managed by the agent-skills repo: change it in ~/agent-skills on the laptop, commit and push"
     cur = files.get(path)
     if op["action"] == "update":
         text = op.get("content")
