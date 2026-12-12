@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="424" viewBox="0 0 1024 424" role="img" aria-labelledby="title desc">
+  <title id="title">homelab-agents architecture</title>
+  <desc id="desc">Slack and the dashboard API submit requests to a hub that gates, routes, and stores work. Kubernetes workers return reports and can queue work for a Mac executor that polls the hub.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L8 4L0 8Z" fill="#83a4c6"/>
+    </marker>
+  </defs>
+  <rect width="1024" height="424" rx="22" fill="#101a29"/>
+  <path d="M32 105H992" stroke="#34445a"/>
+  <g font-family="system-ui, sans-serif">
+    <text x="32" y="52" fill="#f4f8ff" font-size="30" font-weight="700">homelab-agents</text>
+    <text x="32" y="80" fill="#b8cbe0" font-size="16">Kubernetes task execution with a pull-based desktop executor</text>
+
+    <rect x="32" y="160" width="232" height="105" rx="12" fill="#19283c" stroke="#3d536b"/>
+    <text x="52" y="193" fill="#eff6ff" font-size="19" font-weight="700">Slack / dashboard API</text>
+    <text x="52" y="220" fill="#bfd1e5" font-size="14">Requests and follow-ups</text>
+    <text x="52" y="243" fill="#bfd1e5" font-size="14">Selected reports via outbox</text>
+
+    <rect x="335" y="124" width="354" height="259" rx="14" fill="#142c3d" stroke="#54c4bb" stroke-width="2"/>
+    <text x="357" y="157" fill="#f0fcfc" font-size="21" font-weight="700">Hub</text>
+    <rect x="357" y="176" width="310" height="49" rx="8" fill="#203f51"/>
+    <text x="374" y="206" fill="#e8f6ff" font-size="15">Rule gate · thread routing · model batch</text>
+    <rect x="357" y="239" width="310" height="49" rx="8" fill="#203f51"/>
+    <text x="374" y="269" fill="#e8f6ff" font-size="15">SQLite tasks · checkpoints · outbox</text>
+    <rect x="357" y="302" width="310" height="49" rx="8" fill="#203f51"/>
+    <text x="374" y="332" fill="#e8f6ff" font-size="15">Executor queue · leases · results</text>
+
+    <rect x="760" y="145" width="232" height="105" rx="12" fill="#19283c" stroke="#3d536b"/>
+    <text x="780" y="178" fill="#eff6ff" font-size="19" font-weight="700">Kubernetes worker</text>
+    <text x="780" y="205" fill="#bfd1e5" font-size="14">One Job per task</text>
+    <text x="780" y="228" fill="#bfd1e5" font-size="14">Claude Code + report</text>
+
+    <rect x="760" y="281" width="232" height="101" rx="12" fill="#19283c" stroke="#3d536b"/>
+    <text x="780" y="315" fill="#eff6ff" font-size="19" font-weight="700">Mac executor</text>
+    <text x="780" y="341" fill="#bfd1e5" font-size="14">Polls for named capabilities</text>
+    <text x="780" y="363" fill="#bfd1e5" font-size="14">Saves results before sending</text>
+  </g>
+  <g fill="none" stroke="#83a4c6" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M264 197H332"/>
+    <path d="M335 226H267"/>
+    <path d="M689 179H757"/>
+    <path d="M760 220H692"/>
+    <path d="M760 326H692"/>
+  </g>
+</svg>
