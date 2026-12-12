@@ -90,7 +90,9 @@ spec:
               command: [python3, -m, agents.doctor]
               env:
                 - {name: HUB_URL, value: "http://hub.agents.svc:8080"}
-                - {name: DOCTOR_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_TOKEN}}}
+                # its own key (homelab scripts/setup_agents_internal_tokens.py): only its state, /done and
+                # host-access; the check task's DOCTOR_TOKEN cannot use those routes, nor this one the others
+                - {name: DOCTOR_APPROVALS_TOKEN, valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_APPROVALS_TOKEN}}}
                 # Same mode as doctor: report = approved actions are not executed (each says so).
                 - {name: DOCTOR_MODE, value: fix}
                 - {name: DOCTOR_CONFIG, value: /etc/doctor/doctor.json}

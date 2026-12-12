@@ -10,6 +10,7 @@ as its own finding by run_all(), never skipped."""
 import calendar
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -29,10 +30,13 @@ CERT_DAYS = 14
 RESTART_SPIKE = 3
 LIMA_AFTER = 600  # a Lima node NotReady this long gets a lima_restart proposal
 FS_WARN, FS_CRIT = 90, 95
-FS_SKIP = {"tmpfs", "overlay", "squashfs", "nsfs", "ramfs", "devtmpfs", "autofs"}  # and fuse.*
+FS_SKIP = {"tmpfs", "overlay", "squashfs", "nsfs", "ramfs", "devtmpfs", "autofs", "fuse"}  # and fuse.*; fuse: pmxcfs /etc/pve
 HEARTBEAT_STALE = 1200
 HOST_ACCESS_STALE = 3 * 3600
 DEFAULT_HOST_FS_JOBS = "pve-hosts|host-node|host-node-auth"
+# Down targets (review 2026-12-12): every host job, not only the node-exporter ones, so one machine that is off
+# is one finding per IP whichever of its exporters Prometheus misses; *-roaming jobs never.
+DOWN_JOBS = "pve-hosts|host-.*"
 # Alerts a native check already covers for the object they are about (so they are not reported twice), and the
 # always-firing meta alerts. Only what a check really sees: pod state, ready replicas, node readiness, and failed
 # Jobs of a CronJob (KubeJobFailed is suppressed only for those: see _covered_by_check). Rollout-stuck and
@@ -100,6 +104,18 @@ class Ctx:
         # from the hub (agents/doctor.py): the approvals task's latest host access probe per host, and when
         # the first probe was handed out
         self.host_access, self.host_probe_first = {}, None
+        self.check_status = {}  # run_all(): each check's status as it finishes ("ok" or the error)
+
+    def host_unusable(self, host):
+        """Why no host action should be proposed for `host` (its last SSH access probe failed), or None."""
+        r = self.host_access.get(host) if isinstance(self.host_access, dict) else None
+        if isinstance(r, dict) and r.get("ok") is False:
+            from .doctor_hosts import NOT_INSTALLED
+            err = str(r.get("error") or "")
+            if err == NOT_INSTALLED:
+                return "主机动作还没装（homelab scripts/setup_doctor_hostaction.py）"
+            return f"doctor 上次连 {host} 失败（{err[:120]}）"
+        return None
 
     def list(self, path, **q):
         key = (path, tuple(sorted(q.items())))
@@ -245,7 +261,11 @@ def check_nodes(c):
         lima = (c.cfg.get("lima_nodes") or {}).get(name_of(n)) if isinstance(c.cfg.get("lima_nodes"), dict) else None
         if isinstance(lima, dict) and lima.get("host") and lima.get("instance"):
             since = c.since(f"node:{name_of(n)}", ts(ready.get("lastTransitionTime")))
-            if c.now - since >= LIMA_AFTER:
+            why_not = c.host_unusable(str(lima["host"]))
+            if c.now - since >= LIMA_AFTER and why_not:
+                manual = [f"这是 {lima['host']} 上的 Lima VM {lima['instance']}：没有提议 lima_restart，因为{why_not}；"
+                          "人工检查 socket_vmnet 和 limactl list"]
+            elif c.now - since >= LIMA_AFTER:
                 # the Mac mini's socket_vmnet dies and the VM loses its network while limactl still says Running
                 fix = [{"type": "lima_restart", "args": {"host": lima["host"], "instance": lima["instance"]}}]
                 manual = [f"这是 {lima['host']} 上的 Lima VM {lima['instance']}：常见原因是 socket_vmnet 挂了；"
@@ -538,11 +558,10 @@ def check_certs(c):
 
 def _covered_by_check(c, alertname, labels):
     """An alert a native check already reports for the same object."""
-    if alertname == "TargetDown":  # a job the hosts check reads: it reports each down target itself
-        try:
-            return host_job(c.cfg, labels.get("job", ""))
-        except ValueError:
-            return False
+    if alertname == "TargetDown":
+        # a host job the hosts check reads, and only when that check really ran fine this run (it runs before
+        # this one: run_all) with Prometheus configured: otherwise the alert is the only report of the outage
+        return bool(c.cfg.get("prometheus_url")) and c.check_status.get("hosts") == "ok" and down_job(labels.get("job", ""))
     if alertname not in OWNED_ALERTS:
         return False
     if alertname == "KubeJobFailed":  # only the failed Jobs of a CronJob are the cronjobs check's
@@ -635,8 +654,13 @@ def host_fs_jobs(cfg):
 
 
 def host_job(cfg, job):
-    """Whether a Prometheus job is one the hosts check reads (never a *-roaming one: those may be off)."""
+    """Whether a Prometheus job is one the hosts check reads filesystems of (never a *-roaming one: those may be off)."""
     return bool(job) and not job.endswith("-roaming") and re.fullmatch(host_fs_jobs(cfg), job) is not None
+
+
+def down_job(job):
+    """Whether a job's down targets are the hosts check's: pve-hosts and every host-* job, never *-roaming."""
+    return isinstance(job, str) and bool(job) and not job.endswith("-roaming") and re.fullmatch(DOWN_JOBS, job) is not None
 
 
 def prom_query(url, q, timeout=15):
@@ -659,9 +683,24 @@ def _ip(instance):
     return str(instance).rsplit(":", 1)[0] if re.fullmatch(r"[0-9.]+:[0-9]+", str(instance)) else str(instance)
 
 
+def _finite(x):
+    return isinstance(x, float) and math.isfinite(x)
+
+
+def host_ip(cfg, instance):
+    """The IP of a target: the address of `ip:port`, or the IP doctor-config's `hosts` gives a named instance
+    (pve-hosts relabels its targets to pve01/pve02)."""
+    i = _ip(instance)
+    h = (cfg.get("hosts") or {}).get(i) if isinstance(cfg.get("hosts"), dict) else None
+    if isinstance(h, dict) and isinstance(h.get("ip"), str):
+        return h["ip"]
+    return i
+
+
 def check_hosts(c):
-    """Hosts from outside the cluster: full filesystems and down targets (node-exporter jobs in host_fs_jobs,
-    never *-roaming), the pve02 heartbeat's freshness, and the approvals task's SSH access probe."""
+    """Hosts from outside the cluster: full filesystems (node-exporter jobs in host_fs_jobs), down targets (every
+    host job, one finding per IP), the pve02 heartbeat (fresh, has its webhook, posts work), and the approvals
+    task's SSH access probe. *-roaming jobs never produce findings."""
     out = _host_access(c)
     url = c.cfg.get("prometheus_url") or ""
     if not url:
@@ -670,60 +709,8 @@ def check_hosts(c):
     jobs = host_fs_jobs(c.cfg)
     sel = f'job=~"{jobs}"'
     q = lambda expr: prom_query(url, expr)  # noqa: E731 - any failure raises: the check is `error`
-    # filesystems: size, avail and read-only flags joined here, so the filters are plain code
-    size, avail, ro = (q(f"node_filesystem_{m}{{{sel}}}") for m in ("size_bytes", "avail_bytes", "readonly"))
-    key = lambda r: tuple((r.get("metric") or {}).get(k, "") for k in ("job", "instance", "device", "mountpoint", "fstype"))  # noqa: E731
-    avail_by, ro_by = {key(r): _val(r) for r in avail}, {key(r): _val(r) for r in ro}
-    seen = set()
-    for r in sorted(size, key=key):
-        m = r.get("metric") or {}
-        job, inst, mp, fstype = m.get("job", ""), m.get("instance", ""), m.get("mountpoint", ""), m.get("fstype", "")
-        if not host_job(c.cfg, job) or fstype in FS_SKIP or fstype.startswith("fuse.") or ro_by.get(key(r), 0) != 0:
-            continue
-        total, free = _val(r), avail_by.get(key(r))
-        if not total or total <= 0 or free is None or free != free:
-            continue
-        used = 100 * (1 - free / total)
-        if used < FS_WARN or (inst, mp) in seen:
-            continue
-        seen.add((inst, mp))
-        host = m.get("host") or inst
-        out.append(finding("hosts", "critical" if used >= FS_CRIT else "warning", "", "Filesystem", f"{host}:{mp}",
-                           f"主机 {host} 的 {mp} 已用 {used:.0f}%（{fstype}）",
-                           {"instance": inst, "job": job, "mountpoint": mp, "fstype": fstype, "device": m.get("device"),
-                            "used_percent": round(used, 1), "size_bytes": int(total), "avail_bytes": int(free)},
-                           key=f"fs:{inst}:{mp}",
-                           manual=[f"登录 {host} 看 {mp} 下哪些目录占空间（du -xh -d1 {mp} | sort -h）",
-                                   "清理或扩容由人来做：doctor 不删除任何数据"]))
-    # down targets: no successful scrape for 10 minutes
-    down = [r for r in q(f"max_over_time(up{{{sel}}}[10m]) == 0") if host_job(c.cfg, (r.get("metric") or {}).get("job", ""))]
-    guests = c.cfg.get("host_guests") if isinstance(c.cfg.get("host_guests"), dict) else {}
-    down_ids = set()
-    for r in down:
-        m = r.get("metric") or {}
-        down_ids |= {_ip(m.get("instance", "")), m.get("instance", ""), m.get("host", "")}
-        g = guests.get(_ip(m.get("instance", "")))
-        if isinstance(g, dict) and g.get("name"):
-            down_ids.add(g["name"])
-    down_ids.discard("")
-    for r in sorted(down, key=lambda r: ((r.get("metric") or {}).get("job", ""), (r.get("metric") or {}).get("instance", ""))):
-        m = r.get("metric") or {}
-        job, inst = m.get("job", ""), m.get("instance", "")
-        host = m.get("host") or inst
-        fix, manual, extra = [], [], ""
-        g = guests.get(_ip(inst))
-        if isinstance(g, dict) and g.get("host") and g.get("vmid") is not None and g.get("kind") in ("qemu", "lxc"):
-            fix = [{"type": "pve_guest_start", "args": {"host": str(g["host"]), "vmid": str(g["vmid"])}}]
-            needs = [str(x) for x in g.get("needs") or [] if str(x) in down_ids]
-            if needs:
-                extra = f"；它依赖的 {', '.join(needs)} 也停了，先启动那个"
-                manual.append(f"{g.get('name') or host} 依赖 {', '.join(needs)}（例如磁盘在 TrueNAS 上）：先让依赖恢复，再启动它")
-            manual.append(f"批准 pve_guest_start 后，{g['host']} 只在 guest {g['vmid']} 确实是 stopped 且没有 lock 时才启动它")
-        else:
-            manual.append(f"检查 {host} 是否开机、网络是否通、exporter 是否在跑（doctor 不重启物理主机）")
-        out.append(finding("hosts", "critical", "", "Host", host, f"主机 {host}（{job}）10 分钟没有被 Prometheus 抓到{extra}",
-                           {"instance": inst, "job": job, "guest": g if isinstance(g, dict) else None},
-                           key=f"down:{job}:{inst}", fix=fix, manual=manual))
+    out += _filesystems(c, q, sel)
+    out += _down_targets(c, q)
     # the heartbeat on pve02 (homelab hosts/pve02/heartbeat): node-exporter textfile metric. heartbeat_check
     # false in doctor-config turns this part off (after homelab scripts/setup_heartbeat.py --remove)
     if c.cfg.get("heartbeat_check") is False:
@@ -738,6 +725,16 @@ def check_hosts(c):
             out.append(finding("hosts", "warning", "", "Heartbeat", "homelab-heartbeat",
                                f"外部心跳停了：上次运行在 {int(age // 60)} 分钟前", {"age_seconds": int(age)}, key="heartbeat",
                                manual=["在 pve02 上看 systemctl status homelab-heartbeat.timer 和 journalctl -u homelab-heartbeat"]))
+        else:
+            # it runs, but can it tell anyone? (homelab-heartbeat.py writes both 0/1)
+            for metric, key, text, step in (
+                    ("homelab_heartbeat_webhook_missing", "heartbeat-webhook", "外部心跳在跑，但没有 Slack webhook：出事了它发不出消息",
+                     "在笔记本上重跑 homelab scripts/setup_heartbeat.py（它把 webhook 装到 /etc/homelab-heartbeat/webhook）"),
+                    ("homelab_heartbeat_post_failed", "heartbeat-post", "外部心跳在跑，但上一次发 Slack 失败了（下一轮重试）",
+                     "在 pve02 上看 journalctl -u homelab-heartbeat：webhook 是否失效、pve02 能否解析 hooks.slack.com")):
+                if any(_val(r) == 1 for r in q(f"{metric} == 1")):
+                    out.append(finding("hosts", "warning", "", "Heartbeat", "homelab-heartbeat", text, {"metric": metric},
+                                       key=key, manual=[step]))
     elif any(_val(r) == 1 for r in q(f'up{{job="pve-hosts",instance="{hb_inst}"}}')):
         out.append(finding("hosts", "warning", "", "Heartbeat", "homelab-heartbeat",
                            f"外部心跳停了：{hb_inst} 在线，但没有心跳指标", {"metric": "missing"}, key="heartbeat",
@@ -745,13 +742,113 @@ def check_hosts(c):
     return out
 
 
+def _filesystems(c, q, sel):
+    """Full real, writable filesystems. Sizes that are not finite or not positive are skipped; ZFS datasets
+    share their pool's free space, so a pool is one finding (its fullest dataset), not one per dataset."""
+    out = []
+    size, avail, ro = (q(f"node_filesystem_{m}{{{sel}}}") for m in ("size_bytes", "avail_bytes", "readonly"))
+    key = lambda r: tuple((r.get("metric") or {}).get(k, "") for k in ("job", "instance", "device", "mountpoint", "fstype"))  # noqa: E731
+    avail_by, ro_by = {key(r): _val(r) for r in avail}, {key(r): _val(r) for r in ro}
+    worst = {}  # (instance, mountpoint or zfs pool) -> (used, metric, total, free)
+    for r in sorted(size, key=key):
+        m = r.get("metric") or {}
+        job, inst, mp, fstype = m.get("job", ""), m.get("instance", ""), m.get("mountpoint", ""), m.get("fstype", "")
+        if not host_job(c.cfg, job) or fstype in FS_SKIP or fstype.startswith("fuse.") or ro_by.get(key(r), 0) != 0:
+            continue
+        total, free = _val(r), avail_by.get(key(r))
+        if not _finite(total) or total <= 0 or not _finite(free) or free < 0:
+            continue
+        used = 100 * (1 - free / total)
+        unit = (inst, "zfs:" + str(m.get("device") or "").split("/")[0]) if fstype == "zfs" else (inst, mp)
+        if unit not in worst or used > worst[unit][0]:
+            worst[unit] = (used, m, total, free)
+    for (inst, what), (used, m, total, free) in sorted(worst.items()):
+        if used < FS_WARN:
+            continue
+        mp, fstype, job = m.get("mountpoint", ""), m.get("fstype", ""), m.get("job", "")
+        host = m.get("host") or inst
+        pool = what[4:] if what.startswith("zfs:") else None
+        where = f"ZFS 池 {pool}（最满的数据集 {mp}）" if pool else mp
+        out.append(finding("hosts", "critical" if used >= FS_CRIT else "warning", "", "Filesystem",
+                           f"{host}:{'zfs:' + pool if pool else mp}", f"主机 {host} 的 {where} 已用 {used:.0f}%（{fstype}）",
+                           {"instance": inst, "job": job, "mountpoint": mp, "fstype": fstype, "device": m.get("device"),
+                            "pool": pool, "used_percent": round(used, 1), "size_bytes": int(total), "avail_bytes": int(free)},
+                           key=f"fs:{inst}:{what}",
+                           manual=[f"登录 {host} 看 {'zpool list ' + pool + ' 和 zfs list -o space ' + pool if pool else mp + ' 下哪些目录占空间（du -xh -d1 ' + mp + ' | sort -h）'}",
+                                   "清理或扩容由人来做：doctor 不删除任何数据"]))
+    return out
+
+
+def _down_targets(c, q):
+    """Targets with no successful scrape for 10 minutes, one finding per IP (all its down jobs in evidence). A
+    guest in host_guests gets a pve_guest_start proposal, unless its Proxmox host is down too (then the host's
+    finding names it and it has none of its own) or the host's last access probe failed."""
+    out = []
+    rows = [r for r in q(f'max_over_time(up{{job=~"{DOWN_JOBS}"}}[10m]) == 0') if down_job((r.get("metric") or {}).get("job", ""))]
+    guests = c.cfg.get("host_guests") if isinstance(c.cfg.get("host_guests"), dict) else {}
+    hosts_cfg = c.cfg.get("hosts") if isinstance(c.cfg.get("hosts"), dict) else {}
+    by_ip = {}
+    for r in rows:
+        m = r.get("metric") or {}
+        by_ip.setdefault(host_ip(c.cfg, m.get("instance", "")), []).append(m)
+    down_ids = set()
+    for ip, ms in by_ip.items():
+        down_ids |= {ip} | {m.get("instance", "") for m in ms} | {m.get("host", "") for m in ms}
+        g = guests.get(ip)
+        if isinstance(g, dict) and g.get("name"):
+            down_ids.add(g["name"])
+    down_ids.discard("")
+    host_of_ip = {h.get("ip"): name for name, h in hosts_cfg.items() if isinstance(h, dict)}
+    down_hosts = {host_of_ip[ip] for ip in by_ip if ip in host_of_ip}  # Proxmox hosts (and the Mac mini) that are down
+    folded = {}  # down host -> [guest names on it that are down too]
+    for ip in by_ip:
+        g = guests.get(ip)
+        if isinstance(g, dict) and g.get("host") in down_hosts:
+            folded.setdefault(g["host"], []).append(str(g.get("name") or ip))
+    for ip in sorted(by_ip):
+        ms = sorted(by_ip[ip], key=lambda m: (m.get("job", ""), m.get("instance", "")))
+        g = guests.get(ip) if isinstance(guests.get(ip), dict) else None
+        if g and g.get("host") in down_hosts:
+            continue  # folded into its host's finding
+        jobs = sorted({m.get("job", "") for m in ms})
+        name = (g or {}).get("name") or host_of_ip.get(ip) or next((m["host"] for m in ms if m.get("host")), "") or ip
+        fix, manual, extra = [], [], ""
+        if host_of_ip.get(ip) in folded:
+            gs = sorted(folded[host_of_ip[ip]])
+            extra = f"；它上面的 guest 也一起停了：{', '.join(gs)}"
+            manual.append(f"{name} 恢复后，它上面的 guest（{', '.join(gs)}）通常会跟着起来；没起来的下一轮会单独提议启动")
+        if g and g.get("host") and g.get("vmid") is not None and g.get("kind") in ("qemu", "lxc"):
+            why_not = c.host_unusable(str(g["host"]))
+            if why_not:
+                manual.append(f"没有提议启动 guest {g['vmid']}：{why_not}；人工到 {g['host']} 上检查（qm/pct status {g['vmid']}）")
+            else:
+                fix = [{"type": "pve_guest_start", "args": {"host": str(g["host"]), "vmid": str(g["vmid"])}}]
+                manual.append(f"批准 pve_guest_start 后，{g['host']} 只在 guest {g['vmid']} 确实是 stopped 且没有 lock 时才启动它")
+            needs = [str(x) for x in g.get("needs") or [] if str(x) in down_ids]
+            if needs:
+                extra += f"；它依赖的 {', '.join(needs)} 也停了，先启动那个"
+                manual.insert(0, f"{name} 依赖 {', '.join(needs)}（例如磁盘在 TrueNAS 上）：先让依赖恢复，再启动它")
+        else:
+            manual.append(f"检查 {name} 是否开机、网络是否通、exporter 是否在跑（doctor 不重启物理主机）")
+        out.append(finding("hosts", "critical", "", "Host", name, f"主机 {name}（{', '.join(jobs)}）10 分钟没有被 Prometheus 抓到{extra}",
+                           {"ip": ip, "jobs": jobs, "instances": sorted({m.get("instance", "") for m in ms}), "guest": g,
+                            "guests_down": sorted(folded.get(host_of_ip.get(ip), []))},
+                           key=f"down:{ip}", fix=fix, manual=manual))
+    return out
+
+
 def _host_access(c):
     """The approvals task's hourly SSH probe (reported through the hub): failed or older than 3 h -> warning."""
-    out = []
+    from .doctor_hosts import NOT_INSTALLED
+    out, not_installed = [], []
     hosts = c.cfg.get("hosts") if isinstance(c.cfg.get("hosts"), dict) else {}
     acc = c.host_access if isinstance(c.host_access, dict) else {}
     for name in sorted(hosts):
         r = acc.get(name)
+        if isinstance(r, dict) and r.get("ok") is False and str(r.get("error") or "") == NOT_INSTALLED \
+                and c.now - float(r.get("ts") or 0) <= HOST_ACCESS_STALE:
+            not_installed.append(name)  # before setup: one note below, not a warning per host
+            continue
         if not isinstance(r, dict):
             if c.host_probe_first and c.now - c.host_probe_first > HOST_ACCESS_STALE:
                 why = "从来没有收到探测结果"
@@ -767,6 +864,8 @@ def _host_access(c):
                            {"result": r}, key=f"access:{name}",
                            manual=["确认 Secret agents/doctor-ssh 在、主机上的 authorized_keys 行和 doctor-hostaction 装好了"
                                    "（homelab scripts/setup_doctor_hostaction.py）"]))
+    if not_installed:
+        c.notes.append(f"主机动作还没装（{', '.join(not_installed)}）：在笔记本上运行 homelab scripts/setup_doctor_hostaction.py")
     return out
 
 
@@ -777,8 +876,14 @@ CHECKS = [("nodes", check_nodes), ("pods", check_pods), ("workloads", check_work
 
 def run_all(c, checks=None):
     """-> (findings, {check: "ok" | error text}). A check that raises becomes one finding of its own."""
-    out, status = [], {}
-    for name, fn in checks or CHECKS:
+    out, status = [], c.check_status
+    todo = list(checks or CHECKS)
+    # hosts before alerts: whether TargetDown is the hosts check's depends on that check having run fine
+    names = [n for n, _ in todo]
+    if "hosts" in names and "alerts" in names and names.index("hosts") > names.index("alerts"):
+        h = todo.pop(names.index("hosts"))
+        todo.insert(names.index("alerts"), h)
+    for name, fn in todo:
         try:
             out += fn(c)
             status[name] = "ok"
@@ -791,13 +896,18 @@ def run_all(c, checks=None):
     return out, status
 
 
-def load_config(path=None):
-    """The ConfigMap doctor-config, mounted as a file (the doctor's ServiceAccount cannot read ConfigMaps)."""
+def load_config(path=None, strict=False):
+    """The ConfigMap doctor-config, mounted as a file (the doctor's ServiceAccount cannot read ConfigMaps).
+    strict: a file that cannot be read or parsed raises ValueError (the hub: then no host actions)."""
     path = path or os.environ.get("DOCTOR_CONFIG", "/etc/doctor/doctor.json")
     try:
         with open(path) as f:
             cfg = json.load(f)
-    except (OSError, ValueError):
+        if not isinstance(cfg, dict):
+            raise ValueError("doctor.json is not a JSON object")
+    except (OSError, ValueError) as e:
+        if strict:
+            raise ValueError(f"doctor-config {path}: {type(e).__name__}: {e}"[:300]) from None
         cfg = {}
     cfg.setdefault("protected_namespaces", ["vault", "kube-system", "istio-system", "istio-ingress", "metallb-system",
                                             "cert-manager", "argocd", "dns", "forgejo", "authentik", "vaultwarden"])

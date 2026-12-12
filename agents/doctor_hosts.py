@@ -31,18 +31,19 @@ ARGS = {"pve_guest_start": ("host", "vmid"), "lima_restart": ("host", "instance"
 KIND = {"pve_guest_start": "Guest", "lima_restart": "LimaVM", "host_service_restart": "Service"}
 TARGET_ARG = {"pve_guest_start": "vmid", "lima_restart": "instance", "host_service_restart": "unit"}
 VERB = {"pve_guest_start": "pve-guest-start", "lima_restart": "lima-restart", "host_service_restart": "service-restart"}
-# Every argument fits the forced command's own rules (A-Za-z0-9_.@-, no leading '-', 1-64 chars).
-ARG_RX = {"host": re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$"), "vmid": re.compile(r"^[1-9][0-9]{1,8}$"),
-          "instance": re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"),
-          "unit": re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")}
-USER_RX = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-IP_RX = re.compile(r"^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$")
+# Every argument fits the forced command's own rules (A-Za-z0-9_.@-, no leading '-', 1-64 chars). Always
+# fullmatch: re.match with ^…$ would let a trailing newline through.
+ARG_RX = {"host": re.compile(r"[a-z0-9][a-z0-9-]{0,62}"), "vmid": re.compile(r"[1-9][0-9]{1,8}"),
+          "instance": re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"),
+          "unit": re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}")}
+USER_RX = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+IP_RX = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])")
 OK_TEXT = {"pve_guest_start": "已启动", "lima_restart": "已开始，下一轮巡检确认节点是否恢复",
            "host_service_restart": "已重启"}
 
 
 def valid_args(t, args):
-    return all(isinstance(args.get(k), str) and ARG_RX[k].match(args[k]) for k in ARGS[t])
+    return all(isinstance(args.get(k), str) and ARG_RX[k].fullmatch(args[k]) for k in ARGS[t])
 
 
 def host_entry(cfg, host):
@@ -50,7 +51,7 @@ def host_entry(cfg, host):
     h = (cfg.get("hosts") or {}).get(host) if isinstance(cfg.get("hosts"), dict) else None
     if not isinstance(h, dict) or not isinstance(h.get("user"), str) or not isinstance(h.get("ip"), str):
         return None
-    if not USER_RX.match(h["user"]) or not IP_RX.match(h["ip"]):
+    if not USER_RX.fullmatch(h["user"]) or not IP_RX.fullmatch(h["ip"]):
         return None
     return h["user"], h["ip"]
 
@@ -170,7 +171,7 @@ def probe(cfg, runner=subprocess.run):
     hosts = cfg.get("hosts") if isinstance(cfg.get("hosts"), dict) else {}
     out = {}
     for name in sorted(hosts):
-        if not ARG_RX["host"].match(str(name)):
+        if not ARG_RX["host"].fullmatch(str(name)):
             continue
         h = host_entry(cfg, name)
         if h is None:

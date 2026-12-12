@@ -45,14 +45,25 @@ def fs(inst, mp, used, job="host-node", fstype="ext4", ro=0, host=None, device="
 class FakeProm:
     """Answers the hosts check's instant queries from a few tables."""
 
-    def __init__(self, fss=(), down=(), heartbeat=None, pve02_up=True, fail=None):
+    def __init__(self, fss=(), down=(), heartbeat=None, pve02_up=True, fail=None, webhook_missing=0, post_failed=0, raw_fs=None):
         self.fss, self.down, self.heartbeat, self.pve02_up, self.fail = list(fss), list(down), heartbeat, pve02_up, fail
+        self.flags = {"homelab_heartbeat_webhook_missing": webhook_missing, "homelab_heartbeat_post_failed": post_failed}
+        self.raw_fs = raw_fs  # (size rows, avail rows) given as they are, e.g. NaN values
         self.queries = []
 
     def __call__(self, url, q, timeout=15):
         self.queries.append(q)
         if self.fail and self.fail in q:
             raise RuntimeError("Prometheus 查询失败：boom")
+        for metric, v in self.flags.items():
+            if q == f"{metric} == 1":
+                return [series({"instance": "pve02", "job": "pve-hosts"}, 1)] if v else []
+        if self.raw_fs and q.startswith("node_filesystem_size_bytes"):
+            return self.raw_fs[0]
+        if self.raw_fs and q.startswith("node_filesystem_avail_bytes"):
+            return self.raw_fs[1]
+        if self.raw_fs and q.startswith("node_filesystem_readonly"):
+            return []
         if q.startswith("node_filesystem_size_bytes"):
             return [series(m, 1000) for m, _, _ in self.fss]
         if q.startswith("node_filesystem_avail_bytes"):
@@ -212,11 +223,14 @@ class HostsCheck(PromPatch):
 
     def test_target_down_alert_is_covered_by_the_hosts_check(self):
         c = self.ctx()
+        c.check_status["hosts"] = "ok"
         self.assertTrue(checks._covered_by_check(c, "TargetDown", {"job": "pve-hosts"}))
         self.assertTrue(checks._covered_by_check(c, "TargetDown", {"job": "host-node-auth"}))
+        self.assertTrue(checks._covered_by_check(c, "TargetDown", {"job": "host-process"}))  # every host-* job now
+        self.assertTrue(checks._covered_by_check(c, "TargetDown", {"job": "host-gpu"}))
         self.assertFalse(checks._covered_by_check(c, "TargetDown", {"job": "kubelet"}))
         self.assertFalse(checks._covered_by_check(c, "TargetDown", {"job": "host-node-auth-roaming"}))
-        self.assertFalse(checks._covered_by_check(c, "TargetDown", {"job": "host-process"}))  # not a job it reads
+        self.assertFalse(checks._covered_by_check(c, "TargetDown", {"job": "host-process-roaming"}))
 
 
 # --- Lima ----------------------------------------------------------------------------------------------------
@@ -546,6 +560,7 @@ class HubHttpHosts(unittest.TestCase):
     def setUpClass(cls):
         cls.prev = hub.HUB
         hub.DOCTOR_TOKEN = "doctor-secret"
+        hub.DOCTOR_APPROVALS_TOKEN = "approvals-secret"
         cls.hub = hub.build(os.path.join(tempfile.mkdtemp(), "h.db"), launcher=launcher.LocalLauncher(),
                             llm=lambda *a, **k: {"text": "[]", "ok": True, "err": None, "latency": 0, "tokens": 0, "cost": 0})
         cls.hub.doctor.cfg = json.loads(json.dumps(CFG))
@@ -563,13 +578,15 @@ class HubHttpHosts(unittest.TestCase):
 
     req = T.HubHttp.req
     D = {"X-Doctor-Token": "doctor-secret"}
+    AP = {"X-Doctor-Token": "approvals-secret"}
     W = {"X-Watchdog-Token": "watchdog-secret"}
 
-    def test_host_access_route_needs_the_doctor_token(self):
+    def test_host_access_route_needs_the_approvals_token(self):
         body = {"results": {"pve01": {"ok": True}}}
         self.assertEqual(self.req("POST", "/api/internal/doctor/host-access", body, self.W)[0], 401)
         self.assertEqual(self.req("POST", "/api/internal/doctor/host-access", body)[0], 401)
-        self.assertEqual(self.req("POST", "/api/internal/doctor/host-access", body, self.D)[0], 200)
+        self.assertEqual(self.req("POST", "/api/internal/doctor/host-access", body, self.D)[0], 401)  # the check task's: no
+        self.assertEqual(self.req("POST", "/api/internal/doctor/host-access", body, self.AP)[0], 200)
         self.assertTrue(self.req("GET", "/api/internal/doctor/state", headers=self.D)[1]["host_access"]["pve01"]["ok"])
 
     def test_overview_and_one_doctor_escalation_per_episode(self):
@@ -594,7 +611,10 @@ class WatchdogStaleDoctor(unittest.TestCase):
         self.assertIsNone(watchdog.doctor_stale({"now": now, "doctor": {"last_check": now - 149 * 60}}))
         why = watchdog.doctor_stale({"now": now, "doctor": {"last_check": now - 151 * 60}})
         self.assertIn("151 分钟前", why)
-        self.assertIn("没有", watchdog.doctor_stale({"now": now, "doctor": {"last_check": None}}))
+        # right after a rollout: no last_check yet -> the hub's last report time, and with neither: unknown
+        self.assertIsNone(watchdog.doctor_stale({"now": now, "doctor": {"last_check": None}}))
+        self.assertIsNone(watchdog.doctor_stale({"now": now, "doctor": {"last_check": None, "last_run": now - 600}}))
+        self.assertIn("151 分钟前", watchdog.doctor_stale({"now": now, "doctor": {"last_check": None, "last_run": now - 151 * 60}}))
 
     def test_main_escalates_before_judging_tasks(self):
         calls = []

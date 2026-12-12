@@ -23,14 +23,16 @@ HTTP (internal only, port 8080):
   For the watchdog (header X-Watchdog-Token = WATCHDOG_TOKEN):
   GET  /api/internal/overview                        active tasks with recent steps (watchdog input), and
                                                      doctor.last_check (when the doctor last finished a check run)
+                                                     and doctor.last_run (when the hub last got any doctor report)
   POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog, or
                                                      {"doctor_stale": last_check, "reason"} (once per stale episode)
 
-  For the doctor CronJob (header X-Doctor-Token = DOCTOR_TOKEN; agents/doctor.py, agents/doctor_hub.py):
+  For the doctor check CronJob (header X-Doctor-Token = DOCTOR_TOKEN; agents/doctor.py, agents/doctor_hub.py):
   GET  /api/internal/doctor/state                    state blob, open incidents (lease of the hourly run)
-  GET  /api/internal/doctor/state?task=approvals     approved actions to execute (each handed out once)
   POST /api/internal/doctor/report                   {"run", "findings", "actions", "state"}
-  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys", "unknown", "log"}
+  For the doctor-approvals CronJob (header X-Doctor-Token = DOCTOR_APPROVALS_TOKEN; only these three):
+  GET  /api/internal/doctor/state?task=approvals     approved actions to execute (each handed out once)
+  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys", "unknown", "skipped", "log"}
   POST /api/internal/doctor/host-access              {"results": {host: {ok, error}}} (hourly SSH probe)
   For the dashboard (X-Agents-Token, as above):
   GET  /api/doctor                                   last run, open + last-7-day incidents, pending approvals
@@ -70,6 +72,8 @@ DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")    # per-task worker tokens are derived from it
 WATCHDOG_TOKEN = os.environ.get("WATCHDOG_TOKEN", "")
 DOCTOR_TOKEN = os.environ.get("DOCTOR_TOKEN", "")  # the doctor CronJob (agents/doctor.py); unset = doctor routes closed
+# the doctor-approvals CronJob: only the routes in doctor_approvals_route(); DOCTOR_TOKEN cannot use those
+DOCTOR_APPROVALS_TOKEN = os.environ.get("DOCTOR_APPROVALS_TOKEN", "")
 DOCTOR_CHANNEL = os.environ.get("DOCTOR_SLACK_CHANNEL", "") or os.environ.get("SLACK_NOTIFY_CHANNEL", "")  # #agents
 EXECUTOR_TOKEN = os.environ.get("EXECUTOR_TOKEN", "")
 FORGEJO_TOKEN = os.environ.get("FORGEJO_TOKEN", "")  # D6, bot user agents-bot on git.dev.example.com
@@ -512,7 +516,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         worker that leaks its token (prompt injection) can only touch its own task."""
         s = HUB.store
         if p and p[0] == "doctor":
-            if not self._tok("X-Doctor-Token", DOCTOR_TOKEN):
+            want = DOCTOR_APPROVALS_TOKEN if self.doctor_approvals_route(method, p[1:]) else DOCTOR_TOKEN
+            if not (want and self._tok("X-Doctor-Token", want)):
                 return self.send(401, {"error": "unauthorized"})
             return self.doctor_internal(method, p[1:])
         if p in (["overview"], ["escalations"]):
@@ -527,7 +532,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             tasks = s.rows("SELECT id,title,spec,status,state,attention,summary,step,updated FROM tasks WHERE status='running'")
             for t in tasks:
                 t["steps"] = s.rows("SELECT ts,actor,step,note FROM steplog WHERE task_id=? ORDER BY id DESC LIMIT 15", (t["id"],))
-            return self.send(200, {"now": time.time(), "tasks": tasks, "doctor": {"last_check": s.cfg("doctor_last_check")}})
+            last_run = s.cfg("doctor_last_run")
+            return self.send(200, {"now": time.time(), "tasks": tasks, "doctor": {
+                "last_check": s.cfg("doctor_last_check"),
+                "last_run": last_run.get("received") if isinstance(last_run, dict) else None}})
         if method == "POST" and p == ["escalations"]:
             b = self.body()
             if "doctor_stale" in b and "task_id" not in b:
@@ -595,6 +603,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(code, out)
         return self.send(404, {"error": "not found"})
 
+
+    def doctor_approvals_route(self, method, p):
+        """The doctor-approvals task's routes (DOCTOR_APPROVALS_TOKEN only): its state, /done, host-access."""
+        if method == "GET" and p == ["state"]:
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return q.get("task") == ["approvals"]
+        return method == "POST" and (p == ["host-access"] or (len(p) == 3 and p[0] == "approvals" and p[2] == "done"))
 
     def doctor_internal(self, method, p):
         d = HUB.doctor

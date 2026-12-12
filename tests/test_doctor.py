@@ -19,6 +19,7 @@ os.environ.setdefault("WORKER_SECRET", "worker-secret")
 os.environ.setdefault("WATCHDOG_TOKEN", "watchdog-secret")
 os.environ.setdefault("EXECUTOR_TOKEN", "executor-secret")
 os.environ.setdefault("DOCTOR_TOKEN", "doctor-secret")
+os.environ.setdefault("DOCTOR_APPROVALS_TOKEN", "approvals-secret")
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp())
 
 from agents import doctor, doctor_checks as checks, doctor_diag as diag, doctor_hub, doctor_playbook as pb, hub, kube, launcher  # noqa: E402
@@ -865,7 +866,11 @@ class HubSide(unittest.TestCase):
         # the hourly run does not act on that target again within 6 h, even if its report carries older state
         self.d.report({"run": {}, "findings": [F(status="fixing")], "actions": [], "state": {"acted": {}}}, NOW + 60)
         self.assertEqual(self.d.state_for_doctor(NOW + 70)["state"]["acted"], {"db/Pod/pg-0": int(NOW + 50)})
-        self.assertEqual(self.d.approval_done(a["id"], {"ok": True, "result": "again"}, NOW + 50)[0], 409)
+        # a repeated /done (the doctor's retry) is acknowledged and changes nothing
+        n_actions = len(json.loads(self.inc()["actions"]))
+        self.assertEqual(self.d.approval_done(a["id"], {"ok": False, "result": "again"}, NOW + 50), (200, {"ok": True, "ignored": "already recorded"}))
+        self.assertEqual(len(json.loads(self.inc()["actions"])), n_actions)
+        self.assertEqual(self.store.one("SELECT status FROM doctor_approvals WHERE id=?", (a["id"],))["status"], "done")
         self.assertEqual(self.inc()["status"], "fixing")
         self.d.post(NOW + 60)
         self.assertTrue(any("已删除" in p[1] for p in self.slack.posts))
@@ -934,6 +939,7 @@ class HubHttp(unittest.TestCase):
     def setUpClass(cls):
         cls.prev = hub.HUB
         hub.DOCTOR_TOKEN = "doctor-secret"
+        hub.DOCTOR_APPROVALS_TOKEN = "approvals-secret"
         cls.hub = hub.build(os.path.join(tempfile.mkdtemp(), "h.db"), launcher=launcher.LocalLauncher(),
                             llm=lambda *a, **k: {"text": "[]", "ok": True, "err": None, "latency": 0, "tokens": 0, "cost": 0})
         with socket.socket() as sk:
@@ -958,6 +964,7 @@ class HubHttp(unittest.TestCase):
             return err.code, None
 
     D = {"X-Doctor-Token": "doctor-secret"}
+    AP = {"X-Doctor-Token": "approvals-secret"}  # the doctor-approvals task's own token
     A = {"X-Agents-Token": "dash-secret"}
 
     def test_tokens_and_flow(self):
@@ -978,10 +985,15 @@ class HubHttp(unittest.TestCase):
         self.assertEqual(self.req("POST", path, {"operator": "alice", "hash": "bad"}, self.A)[0], 409)
         self.assertEqual(self.req("POST", path, {"operator": "alice", "hash": ap["hash"]}, self.A), (200, {"ok": True, "status": "approved"}))
         self.assertEqual(self.req("POST", f"/api/doctor/approvals/{ap['id']}/reject", {"operator": "alice"}, self.A)[0], 409)
-        self.assertEqual(self.req("POST", "/api/internal/doctor/approvals/999/done", {"ok": True}, self.D)[0], 409)
-        code, got = self.req("GET", "/api/internal/doctor/state?task=approvals", headers=self.D)
+        self.assertEqual(self.req("POST", "/api/internal/doctor/approvals/999/done", {"ok": True}, self.AP)[0], 409)
+        # the check task's token opens none of the approvals routes, and the approvals token nothing else
+        self.assertEqual(self.req("GET", "/api/internal/doctor/state?task=approvals", headers=self.D)[0], 401)
+        self.assertEqual(self.req("POST", f"/api/internal/doctor/approvals/{ap['id']}/done", {"ok": True}, self.D)[0], 401)
+        self.assertEqual(self.req("GET", "/api/internal/doctor/state", headers=self.AP)[0], 401)
+        self.assertEqual(self.req("POST", "/api/internal/doctor/report", {"run": {}}, self.AP)[0], 401)
+        code, got = self.req("GET", "/api/internal/doctor/state?task=approvals", headers=self.AP)
         self.assertIn(ap["id"], [x["id"] for x in got["approved"]])
-        self.assertEqual(self.req("POST", f"/api/internal/doctor/approvals/{ap['id']}/done", {"ok": True, "result": "ok"}, self.D)[0], 200)
+        self.assertEqual(self.req("POST", f"/api/internal/doctor/approvals/{ap['id']}/done", {"ok": True, "result": "ok"}, self.AP)[0], 200)
         self.assertEqual(self.req("GET", "/api/internal/doctor/state", headers=self.D)[1]["state"]["k"], 1)
 
     def test_slack_reply_does_not_reach_the_router(self):

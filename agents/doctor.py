@@ -33,7 +33,10 @@ from .kube import Client, KubeError
 from .llm import FatalLLMError, call
 
 HUB = os.environ.get("HUB_URL", "http://hub.agents.svc:8080")
-TOKEN = os.environ.get("DOCTOR_TOKEN", "")
+# The check task's key is DOCTOR_TOKEN; the approvals task has its own, DOCTOR_APPROVALS_TOKEN (review 2026-12-12):
+# each opens only its own hub routes (agents/hub.py), and each CronJob mounts only its own.
+TOKEN = (os.environ.get("DOCTOR_APPROVALS_TOKEN", "") if os.environ.get("DOCTOR_TASK") == "approvals"
+         else os.environ.get("DOCTOR_TOKEN", ""))
 # Time budget of a check run, in seconds from its start, against the Job's activeDeadlineSeconds (900):
 DEADLINE = 900
 LLM_CUTOFF = DEADLINE - 360  # no new Claude call after this (a call may take 240 s)
@@ -151,6 +154,8 @@ def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=N
         res.update(fp=ap.get("fp"), approval_id=ap.get("id"))
         out.append(res)
         body = {"ok": res["ok"], "result": res.get("result", ""), "forbidden": bool(res.get("forbidden")), "keys": res.get("keys") or []}
+        if res.get("skipped") and not res["ok"]:  # not run at all (e.g. "节点已恢复，未执行"): the hub records it as skipped
+            body["skipped"] = True
         if res.get("unknown"):
             body["unknown"] = True
         if res.get("log"):

@@ -11,13 +11,16 @@ The dashboard approves by id + hash; in Slack the owner replies in the incident'
 Approved actions are picked up by the CronJob doctor-approvals (every 5 minutes, DOCTOR_TASK=approvals); the hub
 itself starts nothing in the cluster and needs no Kubernetes permission for the doctor. A dispatched approval
 without a result after 10 minutes becomes `unknown`: it may have run, so its targets count as acted (6 h) and
-the thread says so. Approval statuses: pending -> approved -> dispatched -> done | failed | unknown; also
+the thread says so. Approval statuses: pending -> approved -> dispatched -> done | failed | unknown | skipped
+(the doctor did not run it: e.g. the Lima node was Ready again); also
 rejected, expired, obsolete (the incident resolved). An action is asked about again only when no approval of
 it is still pending, approved or dispatched.
 
 Host actions (agents/doctor_hosts.py) are checked here against doctor-config's allowlists (the ConfigMap is
-mounted into the hub too) when they are asked about, approved and handed out; at most one per host is handed
-out per approvals run. Once an hour the approvals run is told to probe SSH access to the hosts
+mounted into the hub too, and re-read whenever the file changes: a projected ConfigMap update swaps a
+symlink, so the resolved file is stat()ed; a file that does not parse turns host actions off and is logged)
+when they are asked about, approved and handed out; at most one per host is handed out per approvals run, and
+an approved host action not handed out within HOST_APPROVED_TTL (60 min) of its approval expires instead. Once an hour the approvals run is told to probe SSH access to the hosts
 (POST /api/internal/doctor/host-access); the check run gets the results for its hosts check.
 
 Slack (#agents): one thread per incident: when it opens (what, where, diagnosis or why none, what was done),
@@ -52,6 +55,7 @@ PRODUCED_BY = {"restarts": "pods", "stale_jobs": "cronjobs"}
 MAX_ATTEMPTS = 48  # Slack retries, backoff capped at 30 min: about a day before a notice counts as failed
 STATUSES = ("open", "fixing", "awaiting_approval", "needs_human", "resolved")
 HOST_PROBE_EVERY = 3600
+HOST_APPROVED_TTL = 3600  # an approved host action older than this at hand-out expires (the situation moved on)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS doctor_incidents(id INTEGER PRIMARY KEY, fp TEXT, check_name TEXT, severity TEXT, ns TEXT,
@@ -106,16 +110,51 @@ def _j(s, default):
     return v if isinstance(v, type(default)) else default
 
 
+def closed_config():
+    """The config the hub uses when doctor-config does not parse: the defaults, no hosts, no allowlists."""
+    cfg = checks.load_config(os.devnull)
+    for k in ("hosts", "host_guests", "lima_nodes", "host_services"):
+        cfg[k] = {}
+    return cfg
+
+
 class Doctor:
-    def __init__(self, store, slack=None, allowed=None, channel="", log=print, cfg=None):
+    def __init__(self, store, slack=None, allowed=None, channel="", log=print, cfg=None, cfg_path=None):
         self.store, self.slack, self.allowed, self.channel, self.log = store, slack, allowed, channel, log
-        # doctor-config (deploy/hub.yaml mounts it): the allowlists of the host actions. Unreadable = no
-        # host action is ever asked about, approved or handed out.
-        self.cfg = cfg if cfg is not None else checks.load_config()
+        # doctor-config (deploy/hub.yaml mounts it): the allowlists of the host actions, re-read when the file
+        # changes (self.cfg). Unreadable = no host action is ever asked about, approved or handed out.
+        self._static_cfg = cfg  # tests pass a fixed config
+        self._cfg_path = cfg_path or os.environ.get("DOCTOR_CONFIG", "/etc/doctor/doctor.json")
+        self._cfg_sig, self._cfg = (), {}
         store.c.executescript(SCHEMA)
         cols = {r[1] for r in store.c.execute("PRAGMA table_info(doctor_approvals)")}
         if "keys" not in cols:  # databases from before the column
             store.c.execute("ALTER TABLE doctor_approvals ADD COLUMN keys TEXT DEFAULT '[]'")
+
+    # --- doctor-config ---------------------------------------------------------------------------------
+    @property
+    def cfg(self):
+        if self._static_cfg is not None:
+            return self._static_cfg
+        try:
+            real = os.path.realpath(self._cfg_path)  # ..data -> ..<timestamp>/doctor.json after a ConfigMap update
+            st = os.stat(real)
+            sig = (real, st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError as e:
+            sig = ("missing", type(e).__name__)
+        if sig != self._cfg_sig:
+            self._cfg_sig = sig
+            try:
+                self._cfg = checks.load_config(self._cfg_path, strict=True)
+                self.log(f"doctor: doctor-config loaded ({len(self._cfg.get('hosts') or {})} hosts)")
+            except ValueError as e:
+                self._cfg = closed_config()
+                self.log(f"doctor: doctor-config unreadable, host actions off until it is fixed: {e}")
+        return self._cfg
+
+    @cfg.setter
+    def cfg(self, value):
+        self._static_cfg = value
 
     # --- helpers ---------------------------------------------------------------------------------------
     def incident(self, iid):
@@ -147,12 +186,18 @@ class Doctor:
             self.reconcile(now)
             if task == "approvals":
                 approved, busy_hosts = [], set()
-                for a in self.store.rows("SELECT a.id, a.action, a.incident_id, i.fp FROM doctor_approvals a JOIN doctor_incidents i ON "
+                for a in self.store.rows("SELECT a.id, a.action, a.incident_id, a.decided_ts, i.fp FROM doctor_approvals a JOIN doctor_incidents i ON "
                                          "i.id=a.incident_id WHERE a.status='approved' ORDER BY a.decided_ts"):
                     if len(approved) >= pb.PER_RUN:
                         break
                     act = _j(a["action"], {})
                     n = pb.normalize(act)
+                    if n and pb.is_host(n) and now - (a["decided_ts"] or 0) > HOST_APPROVED_TTL:
+                        self.store.x("UPDATE doctor_approvals SET status='expired', done_ts=?, result=? WHERE id=?",
+                                     (now, "批准后 60 分钟内没有执行：作废", a["id"]))
+                        self.say(a["incident_id"], f"⌛ `{esc(pb.label(n))}`：批准已经超过 60 分钟还没执行，作废了；"
+                                                   "情况可能已经变了，需要的话等下一次请求再批准。")
+                        continue
                     if n and pb.is_host(n):
                         why = self.host_refused(n)
                         if why:  # the allowlist changed since it was approved
@@ -445,25 +490,35 @@ class Doctor:
         now = now or time.time()
         with self.store.tx():
             a = self.store.one("SELECT * FROM doctor_approvals WHERE id=?", (aid,))
-            # unknown: the result came after the 10 minutes; it is still the real one
-            if not a or a["status"] not in ("dispatched", "unknown"):
+            if not a:
+                return 409, {"ok": False, "error": "not dispatched"}
+            # unknown: the result came after the 10 minutes; it is still the real one, but only when the hub's
+            # own reconcile set `unknown` (ok IS NULL). A /done repeated after its result was recorded (the doctor
+            # retries one it did not see answered) is acknowledged and ignored.
+            if a["status"] in ("done", "failed", "skipped") or (a["status"] == "unknown" and a["ok"] is not None):
+                return 200, {"ok": True, "ignored": "already recorded"}
+            if a["status"] not in ("dispatched", "unknown"):
                 return 409, {"ok": False, "error": "not dispatched"}
             ok = body.get("ok") is True
             unknown = not ok and body.get("unknown") is True  # a host action that timed out: it may have run
+            skipped = not ok and not unknown and body.get("skipped") is True  # e.g. the node was Ready again
             result = str(body.get("result") or "")[:300]
             self.store.x("UPDATE doctor_approvals SET status=?, done_ts=?, ok=?, result=? WHERE id=?",
-                         ("done" if ok else "unknown" if unknown else "failed", now, int(ok), result, aid))
+                         ("done" if ok else "unknown" if unknown else "skipped" if skipped else "failed", now, int(ok), result, aid))
             act = _j(a["action"], {})
             if (ok or unknown) and pb.normalize(act):  # the hourly run must not act on the same target (or its owner) within 6 h
                 extra = body.get("keys") if isinstance(body.get("keys"), list) else []
                 self._acted(self._keys(a, extra[:4]), now)
-            d = {"action": act, "ok": ok, "result": result, "forbidden": body.get("forbidden") is True, "ts": now, "approval_id": aid}
+            d = {"action": act, "ok": ok, "result": result, "forbidden": body.get("forbidden") is True and not skipped,
+                 "ts": now, "approval_id": aid}
             if unknown:
                 d["unknown"] = True
+            if skipped:
+                d["skipped"] = True
             self._push(a["incident_id"], "actions", [self._action_entry(d, now)])
             if body.get("log") and pb.normalize(act):  # host output (scrubbed by the doctor): the incident log, never Slack
                 self._push(a["incident_id"], "logs", [{"ts": now, "action": pb.label(pb.normalize(act)), "log": str(body["log"])[-20000:]}])
-            if body.get("forbidden") is True:
+            if d["forbidden"]:
                 self.store.x("UPDATE doctor_incidents SET status='needs_human' WHERE id=? AND status!='resolved'", (a["incident_id"],))
             elif ok:
                 self.store.x("UPDATE doctor_incidents SET status='fixing' WHERE id=? AND status!='resolved'", (a["incident_id"],))

@@ -83,7 +83,22 @@ Phase 2, the hosts (`agents/doctor_hosts.py`, homelab develop.md §24 第 2 阶�
 - Once an hour (the hub keeps the time) `doctor-approvals` runs `ping` on every host and reports it to
   `POST /api/internal/doctor/host-access`.
 - The watchdog escalates once when the doctor's last finished check run (overview `doctor.last_check`) is
-  older than 150 min.
+  older than 150 min (right after a rollout, without it: the hub's last report time; with neither: no alert).
+- Review fixes (2026-12-12):
+  - `doctor-approvals` has its own token `DOCTOR_APPROVALS_TOKEN` (Secret `internal`, homelab
+    the configured deployment procedure), good only for its state, `/done` and `host-access`;
+    `DOCTOR_TOKEN` no longer opens those routes.
+  - The hub re-reads `/etc/doctor/doctor.json` when the file changes (no restart); one that does not parse turns
+    host actions off and is logged.
+  - An approved host action not handed out within 60 min of its approval expires (the thread says so). A
+    repeated `/done` is acknowledged and ignored; "节点已恢复，未执行" is recorded as `skipped` (⏭️).
+  - Down targets: every non-roaming `host-*` job and `pve-hosts`, one finding per IP (its jobs in the evidence);
+    TargetDown counts as the hosts check's only when Prometheus is configured and that check ran fine in the
+    same run (it runs before the Alertmanager check). A down Proxmox host carries its down guests in its own
+    finding and nothing proposes starting them. No proposal for a host whose last access probe failed.
+  - Filesystems: non-finite or non-positive sizes are skipped, ZFS is one finding per pool, plain `fuse`
+    (pmxcfs) is skipped. Before setup, "host actions are not installed" is one note, not a warning per host.
+  - The pve02 heartbeat's `homelab_heartbeat_webhook_missing` / `homelab_heartbeat_post_failed` = 1 are warnings.
 
 ## Who can talk to it (Slack)
 

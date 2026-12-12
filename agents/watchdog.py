@@ -46,13 +46,17 @@ DOCTOR_STALE = 150 * 60  # the doctor runs hourly: two missed runs and some slac
 
 
 def doctor_stale(ov, now=None):
-    """The reason to report a stopped doctor, or None. Hubs without the field (older versions): None."""
+    """The reason to report a stopped doctor, or None. Hubs without the field (older versions): None. Right
+    after a rollout the hub has no doctor_last_check yet: then the time the hub last received any doctor report
+    (last_run) is used, and with neither the state is unknown, not an alert."""
     if not isinstance(ov.get("doctor"), dict):
         return None
     now = now if now is not None else ov.get("now") or time.time()
     last = ov["doctor"].get("last_check")
-    if not isinstance(last, (int, float)):
-        return "hub 没有 doctor 完成巡检的记录"
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        last = ov["doctor"].get("last_run")
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        return None
     if now - last > DOCTOR_STALE:
         return f"doctor 上次完成巡检是 {int((now - last) // 60)} 分钟前（超过 {DOCTOR_STALE // 60} 分钟）"
     return None
@@ -89,7 +93,9 @@ def main():
     why = doctor_stale(ov)
     if why:
         print("watchdog:", why)
-        hub("POST", "/api/internal/escalations", {"doctor_stale": (ov.get("doctor") or {}).get("last_check"), "reason": why})
+        d = ov.get("doctor") or {}
+        last = d.get("last_check") if isinstance(d.get("last_check"), (int, float)) else d.get("last_run")
+        hub("POST", "/api/internal/escalations", {"doctor_stale": last, "reason": why})
     flagged = 0
     for t in ov["tasks"]:
         try:
