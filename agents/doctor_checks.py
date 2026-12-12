@@ -31,6 +31,9 @@ RESTART_SPIKE = 3
 # generation-mismatch alerts, KubeDaemonSetMisScheduled and KubeJobNotCompleted are never suppressed: no
 # check looks at those.
 IGNORED_ALERTS = {"Watchdog", "InfoInhibitor"}
+# Alertmanager's own decision that nobody should hear about an alert: homelab 60-monitoring-values.yaml routes
+# the *-roaming jobs (machines that may be off: mbp, ubuntu-5090, win-station, the Windows PC) to "null".
+QUIET_RECEIVERS = {"null"}
 OWNED_ALERTS = {
     "KubePodCrashLooping": "pods", "KubePodNotReady": "pods", "KubeContainerWaiting": "pods",
     "KubeDeploymentReplicasMismatch": "workloads", "KubeStatefulSetReplicasMismatch": "workloads",
@@ -535,6 +538,9 @@ def check_alerts(c):
         labels = a.get("labels") or {}
         name, sev = labels.get("alertname", ""), labels.get("severity")
         if sev not in ("warning", "critical") or name in IGNORED_ALERTS or _covered_by_check(c, name, labels):
+            continue
+        receivers = {r.get("name") for r in a.get("receivers") or [] if isinstance(r, dict)}
+        if receivers and receivers <= QUIET_RECEIVERS:
             continue
         where = " ".join(str(labels.get(k, "")) for k in ("node", "instance", "kubernetes_node", "nodename"))
         if any(d and d in where for d in down):

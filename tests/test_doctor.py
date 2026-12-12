@@ -308,7 +308,12 @@ class Checks(Base):
                    "annotations": {"summary": "10% of targets are down"}},
                   {"labels": {"alertname": "KubeMemoryOvercommit", "severity": "warning"}, "fingerprint": "def"},
                   {"labels": {"alertname": "NodeDown", "severity": "critical", "instance": "ubuntu-5090:9100"}, "fingerprint": "x"},
-                  {"labels": {"alertname": "Chatty", "severity": "info"}}]
+                  {"labels": {"alertname": "Chatty", "severity": "info"}},
+                  # routed only to receiver "null" (the *-roaming jobs of machines that may be off): nobody hears it
+                  {"labels": {"alertname": "TargetDown", "severity": "warning", "job": "host-gpu-roaming"},
+                   "fingerprint": "r", "receivers": [{"name": "null"}]},
+                  {"labels": {"alertname": "KubeQuotaExceeded", "severity": "warning"}, "fingerprint": "q",
+                   "receivers": [{"name": "null"}, {"name": "slack"}]}]
         seen = {}
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -332,7 +337,7 @@ class Checks(Base):
         finally:
             srv.shutdown()
         self.assertEqual(seen["path"], "/api/v2/alerts?active=true&silenced=false&inhibited=false")
-        self.assertEqual(sorted(f["target"]["name"] for f in out), ["KubeMemoryOvercommit", "TargetDown"])
+        self.assertEqual(sorted(f["target"]["name"] for f in out), ["KubeMemoryOvercommit", "KubeQuotaExceeded", "TargetDown"])
 
     def test_http_probes(self):
         cfg = {**CFG, "probes": {"http": [{"url": "https://a", "expect": 200}, {"url": "https://b", "expect": 200},
