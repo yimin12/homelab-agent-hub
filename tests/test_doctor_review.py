@@ -1,5 +1,7 @@
 """Doctor phase 2, review fixes (2026-12-12): the items of the two reviews, one test class each (item numbers as
 in the review). Uses the fixtures of test_doctor and test_doctor_hosts; nothing real is contacted."""
+import textwrap
+import re
 import json
 import os
 import shutil
@@ -309,18 +311,17 @@ class Lows(unittest.TestCase):
         self.assertNotIn("pve01\n", hosts.probe({"hosts": {"pve01\n": {"ip": "192.168.10.20", "user": "doctor"}}}))
 
     def test_each_cronjob_mounts_only_its_own_token(self):
-        import yaml
-        docs = {d["metadata"]["name"]: d for d in yaml.safe_load_all(open(os.path.join(REPO, "deploy", "doctor.yaml")))}
+        docs = {m.group(1): d for d in _yaml_docs("doctor.yaml")
+                for m in [re.search(r"^metadata: \{name: ([\w-]+)\}", d, re.M)] if m}
 
-        def env(name):
-            c = docs[name]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
-            return {e["name"]: e for e in c["env"]}
+        def env(name):  # flow-style env entries: `- {name: X, ...}` -> {X: the rest}
+            return dict(re.findall(r"^\s+- \{name: ([A-Z_]+), (.*)\}\s*(?:#.*)?$", docs[name], re.M))
         self.assertIn("DOCTOR_TOKEN", env("doctor"))
         self.assertNotIn("DOCTOR_APPROVALS_TOKEN", env("doctor"))
         self.assertIn("DOCTOR_APPROVALS_TOKEN", env("doctor-approvals"))
         self.assertNotIn("DOCTOR_TOKEN", env("doctor-approvals"))
-        self.assertEqual(env("doctor-approvals")["DOCTOR_APPROVALS_TOKEN"]["valueFrom"]["secretKeyRef"],
-                         {"name": "internal", "key": "DOCTOR_APPROVALS_TOKEN"})
+        self.assertEqual(env("doctor-approvals")["DOCTOR_APPROVALS_TOKEN"],
+                         "valueFrom: {secretKeyRef: {name: internal, key: DOCTOR_APPROVALS_TOKEN}}")
 
     def test_the_approvals_task_sends_its_own_token(self):
         import importlib
@@ -339,13 +340,19 @@ class Lows(unittest.TestCase):
             importlib.reload(doctor)
 
 
+def _yaml_docs(name):
+    """deploy/<name> split into its YAML documents (CI is stdlib-only: no PyYAML)."""
+    with open(os.path.join(REPO, "deploy", name)) as f:
+        return re.split(r"^---\s*$", f.read(), flags=re.M)
+
+
 class ShippedConfig(unittest.TestCase):
     """deploy/config.yaml's doctor-config: filled from the live hosts (2026-12-12), every entry consistent."""
 
     def cfg(self):
-        import yaml
-        doc = [d for d in yaml.safe_load_all(open(os.path.join(REPO, "deploy", "config.yaml"))) if d["metadata"]["name"] == "doctor-config"][0]
-        return json.loads(doc["data"]["doctor.json"])
+        doc = [d for d in _yaml_docs("config.yaml") if re.search(r"^metadata: \{name: doctor-config\}", d, re.M)][0]
+        block = doc.split("  doctor.json: |\n", 1)[1]
+        return json.loads(textwrap.dedent("".join(l + "\n" for l in block.split("\n") if l.startswith("    ") or not l.strip())))
 
     def test_allowlists(self):
         c = self.cfg()
