@@ -10,7 +10,9 @@ DOCTOR_TASK=check, hourly: checks the whole homelab, fixes what is safe and reve
   5. POST hub /api/internal/doctor/report     run summary, findings with their plan, actions, new state
 
 DOCTOR_TASK=approvals, every 5 minutes: the canary, then GET .../state?task=approvals, re-check and run each
-approved action, POST .../approvals/<id>/done. No checks, no model.
+approved action, POST .../approvals/<id>/done. No checks, no model. Host actions (agents/doctor_hosts.py: ssh to a
+forced command on the host) run only here, and once an hour (when the hub says so) the SSH access probe runs:
+POST .../host-access.
 
 The hub is the only writer of SQLite and the only one that talks to Slack. DOCTOR_MODE=report never writes
 to the cluster. Code/config changes, Terraform, Vault unseal, host reboots, secret rotation and deleting data
@@ -25,6 +27,7 @@ import urllib.request
 
 from . import doctor_checks as checks
 from . import doctor_diag as diag
+from . import doctor_hosts as hosts
 from . import doctor_playbook as pb
 from .kube import Client, KubeError
 from .llm import FatalLLMError, call
@@ -126,7 +129,7 @@ def canary_finding(why):
                                   "修好之前 doctor 只报告，不会自动处理任何问题"])
 
 
-def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=None):
+def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=None, ssh=None):
     """DOCTOR_TASK=approvals: execute approved actions (re-checking each target first), report each result.
     A result the hub does not take is retried once; the others are still reported, and the summary carries
     the error (an approval left without /done becomes `unknown` on the hub after 10 minutes)."""
@@ -137,6 +140,7 @@ def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=N
     got = hub("GET", "/api/internal/doctor/state?task=approvals")
     play = pb.Playbook(kube, cfg, {}, mode, now)
     play.writes_off = off
+    play.task, play.ssh = "approvals", ssh
     out, errors = [], []
     for ap in got.get("approved") or []:
         a = pb.normalize(ap.get("action"))
@@ -147,6 +151,10 @@ def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=N
         res.update(fp=ap.get("fp"), approval_id=ap.get("id"))
         out.append(res)
         body = {"ok": res["ok"], "result": res.get("result", ""), "forbidden": bool(res.get("forbidden")), "keys": res.get("keys") or []}
+        if res.get("unknown"):
+            body["unknown"] = True
+        if res.get("log"):
+            body["log"] = diag.scrub(str(res["log"]))[-10000:]
         for attempt in (1, 2):
             try:
                 hub("POST", f"/api/internal/doctor/approvals/{int(ap['id'])}/done", body)
@@ -155,6 +163,13 @@ def run_approvals(kube, hub=hub_call, mode="report", cfg=None, now=None, image=N
                 if attempt == 2:
                     errors.append(f"#{ap.get('id')}: {_err(e)}")
     s = {"mode": mode, "canary": off or "ok", "actions": len(out), "writes": len(kube.writes)}
+    if got.get("probe_hosts"):  # hourly (the hub keeps the time): read-only `ping` on every host
+        try:
+            res = hosts.probe(cfg, **({"runner": ssh} if ssh else {}))
+            hub("POST", "/api/internal/doctor/host-access", {"results": res})
+            s["probe"] = {h: r["ok"] for h, r in res.items()}
+        except Exception as e:  # noqa: BLE001 - the actions above are reported already
+            errors.append(f"host probe: {_err(e)}")
     if errors:
         s["error"] = "结果没有交给 hub：" + "; ".join(errors)
     return s, out
@@ -177,6 +192,8 @@ def run(kube, hub=hub_call, mode="report", cfg=None, now=None, llm=call, checks_
     incidents = got.get("incidents") or {}  # fp -> {id, status, muted_until}
     actions, findings, check_status, error = [], [], {}, None
     ctx = checks.Ctx(kube, now, state, cfg)
+    ctx.host_access = got.get("host_access") if isinstance(got.get("host_access"), dict) else {}
+    ctx.host_probe_first = got.get("host_probe_first") if isinstance(got.get("host_probe_first"), (int, float)) else None
     try:
         play = pb.Playbook(kube, cfg, state, mode, now)
         play.writes_off = off

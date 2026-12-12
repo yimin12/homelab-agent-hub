@@ -49,8 +49,11 @@ spec:
             - {name: data, mountPath: /data}
             - {name: home, mountPath: /home/agent}
             - {name: tmp, mountPath: /tmp}
+            # doctor-config: the allowlists the hub checks host actions against (agents/doctor_hub.py)
+            - {name: doctor-config, mountPath: /etc/doctor, readOnly: true}
       volumes:
         - {name: data, persistentVolumeClaim: {claimName: hub-data}}
+        - {name: doctor-config, configMap: {name: doctor-config}}
         - {name: home, emptyDir: {sizeLimit: 256Mi}}
         - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
 ---

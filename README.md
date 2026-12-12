@@ -64,6 +64,27 @@ closed, marks an approval dispatched 10 min without a result as `unknown` (its t
 per incident in #agents, and takes `批准`, `批准 N`, `拒绝`, `忽略` as exact replies in that thread from
 `SLACK_ALLOWED_USERS` only. The dashboard's 基础设施 → 巡检 tab reads `GET /api/doctor` and approves by id + hash.
 
+Phase 2, the hosts (`agents/doctor_hosts.py`, homelab develop.md §24 第 2 阶段):
+
+- Check `hosts` (Prometheus `PROMETHEUS_URL`, read only): filesystems ≥ 90 % (warning) / ≥ 95 % (critical) on the
+  node-exporter jobs of `host_fs_jobs` (real, writable filesystems only; `*-roaming` jobs never count), targets
+  down 10 min (a guest in `host_guests` gets a `pve_guest_start` proposal, which says when a guest it `needs` is
+  down too; a TargetDown alert for those jobs counts as this check's), the pve02 heartbeat's textfile metric
+  older than 20 min or missing while pve02 is up, and the hourly SSH access probe failed or older than 3 h.
+- A NotReady node in `lima_nodes` for 10 min gets a `lima_restart` proposal.
+- Host actions `pve_guest_start`, `lima_restart`, `host_service_restart`: always approval (never tier 1),
+  never in report mode, run only by `doctor-approvals`, at most one per host per run. The hub (it mounts
+  `doctor-config` too) and the playbook check them against `hosts`, `host_guests`, `lima_nodes` and
+  `host_services`. They run as `ssh … <user>@<ip> <verb> <arg>` (argv, no shell, 120 s) with the key of Secret
+  `doctor-ssh` into the forced command `doctor-hostaction` on the host (homelab `hosts/doctor-hostaction/`):
+  exit 0 ok, 3 refused by the host (a person looks), 2 rejected, else failed; a timeout is `unknown`.
+  `lima_restart` re-reads its node first and does nothing when it is Ready. Output (last 4 KB, scrubbed) goes
+  to the incident log. Without the Secret every host action fails with "host actions are not installed".
+- Once an hour (the hub keeps the time) `doctor-approvals` runs `ping` on every host and reports it to
+  `POST /api/internal/doctor/host-access`.
+- The watchdog escalates once when the doctor's last finished check run (overview `doctor.last_check`) is
+  older than 150 min.
+
 ## Who can talk to it (Slack)
 
 - `SLACK_ALLOWED_USERS` in `deploy/config.yaml` (ConfigMap `agents-config`): comma-separated Slack user ids.

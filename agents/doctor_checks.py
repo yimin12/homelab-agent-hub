@@ -11,8 +11,10 @@ import calendar
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .kube import name_of, ns_of
@@ -25,6 +27,12 @@ WORKLOAD_AFTER = 900  # ready < desired > 15 min
 ARGO_AFTER = 900
 CERT_DAYS = 14
 RESTART_SPIKE = 3
+LIMA_AFTER = 600  # a Lima node NotReady this long gets a lima_restart proposal
+FS_WARN, FS_CRIT = 90, 95
+FS_SKIP = {"tmpfs", "overlay", "squashfs", "nsfs", "ramfs", "devtmpfs", "autofs"}  # and fuse.*
+HEARTBEAT_STALE = 1200
+HOST_ACCESS_STALE = 3 * 3600
+DEFAULT_HOST_FS_JOBS = "pve-hosts|host-node|host-node-auth"
 # Alerts a native check already covers for the object they are about (so they are not reported twice), and the
 # always-firing meta alerts. Only what a check really sees: pod state, ready replicas, node readiness, and failed
 # Jobs of a CronJob (KubeJobFailed is suppressed only for those: see _covered_by_check). Rollout-stuck and
@@ -89,6 +97,9 @@ class Ctx:
         self.notes = []
         self._cache = {}
         self.seen_since = set()
+        # from the hub (agents/doctor.py): the approvals task's latest host access probe per host, and when
+        # the first probe was handed out
+        self.host_access, self.host_probe_first = {}, None
 
     def list(self, path, **q):
         key = (path, tuple(sorted(q.items())))
@@ -230,8 +241,18 @@ def check_nodes(c):
         if is_ephemeral(n):
             c.notes.append(f"节点 {name_of(n)} 不在线（ephemeral，可能关机了，不算故障）")
             continue
+        fix, manual = [], []
+        lima = (c.cfg.get("lima_nodes") or {}).get(name_of(n)) if isinstance(c.cfg.get("lima_nodes"), dict) else None
+        if isinstance(lima, dict) and lima.get("host") and lima.get("instance"):
+            since = c.since(f"node:{name_of(n)}", ts(ready.get("lastTransitionTime")))
+            if c.now - since >= LIMA_AFTER:
+                # the Mac mini's socket_vmnet dies and the VM loses its network while limactl still says Running
+                fix = [{"type": "lima_restart", "args": {"host": lima["host"], "instance": lima["instance"]}}]
+                manual = [f"这是 {lima['host']} 上的 Lima VM {lima['instance']}：常见原因是 socket_vmnet 挂了；"
+                          "批准 lima_restart 后 doctor 会先确认节点仍然 NotReady，再让主机检查后重启 VM"]
         out.append(finding("nodes", "critical", "", "Node", name_of(n), f"节点 {name_of(n)} 不是 Ready（{ready.get('reason') or ready.get('status') or '未知'}）",
-                           {"reason": ready.get("reason"), "message": ready.get("message"), "since": ready.get("lastTransitionTime")}))
+                           {"reason": ready.get("reason"), "message": ready.get("message"), "since": ready.get("lastTransitionTime")},
+                           fix=fix, **({"manual": manual} if manual else {})))
     return out
 
 
@@ -517,6 +538,11 @@ def check_certs(c):
 
 def _covered_by_check(c, alertname, labels):
     """An alert a native check already reports for the same object."""
+    if alertname == "TargetDown":  # a job the hosts check reads: it reports each down target itself
+        try:
+            return host_job(c.cfg, labels.get("job", ""))
+        except ValueError:
+            return False
     if alertname not in OWNED_ALERTS:
         return False
     if alertname == "KubeJobFailed":  # only the failed Jobs of a CronJob are the cronjobs check's
@@ -598,9 +624,152 @@ def check_probes(c, http=http_status):
     return out
 
 
+# --- hosts (Prometheus) ----------------------------------------------------------------------------------
+
+def host_fs_jobs(cfg):
+    """The job regex of the hosts check (cfg host_fs_jobs). Only plain names, | . * and -: it goes into PromQL."""
+    jobs = cfg.get("host_fs_jobs") or DEFAULT_HOST_FS_JOBS
+    if not isinstance(jobs, str) or not re.fullmatch(r"[A-Za-z0-9_|.*-]{1,200}", jobs):
+        raise ValueError("doctor-config host_fs_jobs 不合规")
+    return jobs
+
+
+def host_job(cfg, job):
+    """Whether a Prometheus job is one the hosts check reads (never a *-roaming one: those may be off)."""
+    return bool(job) and not job.endswith("-roaming") and re.fullmatch(host_fs_jobs(cfg), job) is not None
+
+
+def prom_query(url, q, timeout=15):
+    """An instant query -> the result vector [{metric, value: [ts, "v"]}]. Raises on any failure."""
+    with urllib.request.urlopen(url.rstrip("/") + "/api/v1/query?" + urllib.parse.urlencode({"query": q}), timeout=timeout) as r:
+        body = json.load(r)
+    if body.get("status") != "success" or (body.get("data") or {}).get("resultType") != "vector":
+        raise RuntimeError(f"Prometheus 查询失败：{str(body.get('error') or body.get('status'))[:160]}")
+    return body["data"]["result"]
+
+
+def _val(r):
+    try:
+        return float((r.get("value") or [0, "nan"])[1])
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _ip(instance):
+    return str(instance).rsplit(":", 1)[0] if re.fullmatch(r"[0-9.]+:[0-9]+", str(instance)) else str(instance)
+
+
+def check_hosts(c):
+    """Hosts from outside the cluster: full filesystems and down targets (node-exporter jobs in host_fs_jobs,
+    never *-roaming), the pve02 heartbeat's freshness, and the approvals task's SSH access probe."""
+    out = _host_access(c)
+    url = c.cfg.get("prometheus_url") or ""
+    if not url:
+        c.notes.append("没有配置 PROMETHEUS_URL，跳过主机检查")
+        return out
+    jobs = host_fs_jobs(c.cfg)
+    sel = f'job=~"{jobs}"'
+    q = lambda expr: prom_query(url, expr)  # noqa: E731 - any failure raises: the check is `error`
+    # filesystems: size, avail and read-only flags joined here, so the filters are plain code
+    size, avail, ro = (q(f"node_filesystem_{m}{{{sel}}}") for m in ("size_bytes", "avail_bytes", "readonly"))
+    key = lambda r: tuple((r.get("metric") or {}).get(k, "") for k in ("job", "instance", "device", "mountpoint", "fstype"))  # noqa: E731
+    avail_by, ro_by = {key(r): _val(r) for r in avail}, {key(r): _val(r) for r in ro}
+    seen = set()
+    for r in sorted(size, key=key):
+        m = r.get("metric") or {}
+        job, inst, mp, fstype = m.get("job", ""), m.get("instance", ""), m.get("mountpoint", ""), m.get("fstype", "")
+        if not host_job(c.cfg, job) or fstype in FS_SKIP or fstype.startswith("fuse.") or ro_by.get(key(r), 0) != 0:
+            continue
+        total, free = _val(r), avail_by.get(key(r))
+        if not total or total <= 0 or free is None or free != free:
+            continue
+        used = 100 * (1 - free / total)
+        if used < FS_WARN or (inst, mp) in seen:
+            continue
+        seen.add((inst, mp))
+        host = m.get("host") or inst
+        out.append(finding("hosts", "critical" if used >= FS_CRIT else "warning", "", "Filesystem", f"{host}:{mp}",
+                           f"主机 {host} 的 {mp} 已用 {used:.0f}%（{fstype}）",
+                           {"instance": inst, "job": job, "mountpoint": mp, "fstype": fstype, "device": m.get("device"),
+                            "used_percent": round(used, 1), "size_bytes": int(total), "avail_bytes": int(free)},
+                           key=f"fs:{inst}:{mp}",
+                           manual=[f"登录 {host} 看 {mp} 下哪些目录占空间（du -xh -d1 {mp} | sort -h）",
+                                   "清理或扩容由人来做：doctor 不删除任何数据"]))
+    # down targets: no successful scrape for 10 minutes
+    down = [r for r in q(f"max_over_time(up{{{sel}}}[10m]) == 0") if host_job(c.cfg, (r.get("metric") or {}).get("job", ""))]
+    guests = c.cfg.get("host_guests") if isinstance(c.cfg.get("host_guests"), dict) else {}
+    down_ids = set()
+    for r in down:
+        m = r.get("metric") or {}
+        down_ids |= {_ip(m.get("instance", "")), m.get("instance", ""), m.get("host", "")}
+        g = guests.get(_ip(m.get("instance", "")))
+        if isinstance(g, dict) and g.get("name"):
+            down_ids.add(g["name"])
+    down_ids.discard("")
+    for r in sorted(down, key=lambda r: ((r.get("metric") or {}).get("job", ""), (r.get("metric") or {}).get("instance", ""))):
+        m = r.get("metric") or {}
+        job, inst = m.get("job", ""), m.get("instance", "")
+        host = m.get("host") or inst
+        fix, manual, extra = [], [], ""
+        g = guests.get(_ip(inst))
+        if isinstance(g, dict) and g.get("host") and g.get("vmid") is not None and g.get("kind") in ("qemu", "lxc"):
+            fix = [{"type": "pve_guest_start", "args": {"host": str(g["host"]), "vmid": str(g["vmid"])}}]
+            needs = [str(x) for x in g.get("needs") or [] if str(x) in down_ids]
+            if needs:
+                extra = f"；它依赖的 {', '.join(needs)} 也停了，先启动那个"
+                manual.append(f"{g.get('name') or host} 依赖 {', '.join(needs)}（例如磁盘在 TrueNAS 上）：先让依赖恢复，再启动它")
+            manual.append(f"批准 pve_guest_start 后，{g['host']} 只在 guest {g['vmid']} 确实是 stopped 且没有 lock 时才启动它")
+        else:
+            manual.append(f"检查 {host} 是否开机、网络是否通、exporter 是否在跑（doctor 不重启物理主机）")
+        out.append(finding("hosts", "critical", "", "Host", host, f"主机 {host}（{job}）10 分钟没有被 Prometheus 抓到{extra}",
+                           {"instance": inst, "job": job, "guest": g if isinstance(g, dict) else None},
+                           key=f"down:{job}:{inst}", fix=fix, manual=manual))
+    # the heartbeat on pve02 (homelab hosts/pve02/heartbeat): node-exporter textfile metric
+    hb = q("time() - homelab_heartbeat_last_run_timestamp_seconds")
+    hb_inst = str(c.cfg.get("heartbeat_instance") or "pve02")
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", hb_inst):
+        raise ValueError("doctor-config heartbeat_instance 不合规")
+    if hb:
+        age = min(_val(r) for r in hb)
+        if age > HEARTBEAT_STALE:
+            out.append(finding("hosts", "warning", "", "Heartbeat", "homelab-heartbeat",
+                               f"外部心跳停了：上次运行在 {int(age // 60)} 分钟前", {"age_seconds": int(age)}, key="heartbeat",
+                               manual=["在 pve02 上看 systemctl status homelab-heartbeat.timer 和 journalctl -u homelab-heartbeat"]))
+    elif any(_val(r) == 1 for r in q(f'up{{job="pve-hosts",instance="{hb_inst}"}}')):
+        out.append(finding("hosts", "warning", "", "Heartbeat", "homelab-heartbeat",
+                           f"外部心跳停了：{hb_inst} 在线，但没有心跳指标", {"metric": "missing"}, key="heartbeat",
+                           manual=["在 pve02 上看 homelab-heartbeat 是否装了、textfile 目录是否是 node-exporter 读的那个"]))
+    return out
+
+
+def _host_access(c):
+    """The approvals task's hourly SSH probe (reported through the hub): failed or older than 3 h -> warning."""
+    out = []
+    hosts = c.cfg.get("hosts") if isinstance(c.cfg.get("hosts"), dict) else {}
+    acc = c.host_access if isinstance(c.host_access, dict) else {}
+    for name in sorted(hosts):
+        r = acc.get(name)
+        if not isinstance(r, dict):
+            if c.host_probe_first and c.now - c.host_probe_first > HOST_ACCESS_STALE:
+                why = "从来没有收到探测结果"
+            else:
+                continue
+        elif c.now - float(r.get("ts") or 0) > HOST_ACCESS_STALE:
+            why = f"最近一次探测结果是 {int((c.now - float(r.get('ts') or 0)) // 3600)} 小时前的"
+        elif not r.get("ok"):
+            why = f"探测失败：{str(r.get('error') or '')[:160]}"
+        else:
+            continue
+        out.append(finding("hosts", "warning", "", "HostAccess", name, f"doctor 连不上主机 {name}（主机动作不可用）：{why}",
+                           {"result": r}, key=f"access:{name}",
+                           manual=["确认 Secret agents/doctor-ssh 在、主机上的 authorized_keys 行和 doctor-hostaction 装好了"
+                                   "（homelab scripts/setup_doctor_hostaction.py）"]))
+    return out
+
+
 CHECKS = [("nodes", check_nodes), ("pods", check_pods), ("workloads", check_workloads), ("cronjobs", check_cronjobs),
           ("argocd", check_argo), ("certs", check_certs), ("alerts", check_alerts), ("vault", check_vault),
-          ("probes", check_probes)]
+          ("probes", check_probes), ("hosts", check_hosts)]
 
 
 def run_all(c, checks=None):
@@ -636,4 +805,9 @@ def load_config(path=None):
     cfg.setdefault("probes", DEFAULT_PROBES)
     cfg.setdefault("ephemeral_nodes", ["ubuntu-5090"])  # also known when gone from the node list
     cfg["alertmanager_url"] = os.environ.get("ALERTMANAGER_URL", cfg.get("alertmanager_url", ""))
+    cfg["prometheus_url"] = os.environ.get("PROMETHEUS_URL", cfg.get("prometheus_url", ""))
+    for k in ("hosts", "host_guests", "lima_nodes", "host_services"):
+        if not isinstance(cfg.get(k), dict):
+            cfg[k] = {}
+    cfg.setdefault("host_fs_jobs", DEFAULT_HOST_FS_JOBS)
     return cfg

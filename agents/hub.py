@@ -21,14 +21,17 @@ HTTP (internal only, port 8080):
   POST /api/internal/tasks/<id>/proposal             speculative task: {"changes", "summary", "tests"} ->
                                                      the hub re-checks the thresholds and opens a DRAFT PR
   For the watchdog (header X-Watchdog-Token = WATCHDOG_TOKEN):
-  GET  /api/internal/overview                        active tasks with recent steps (watchdog input)
-  POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog
+  GET  /api/internal/overview                        active tasks with recent steps (watchdog input), and
+                                                     doctor.last_check (when the doctor last finished a check run)
+  POST /api/internal/escalations                     {"task_id", "verdict", "reason"} from the watchdog, or
+                                                     {"doctor_stale": last_check, "reason"} (once per stale episode)
 
   For the doctor CronJob (header X-Doctor-Token = DOCTOR_TOKEN; agents/doctor.py, agents/doctor_hub.py):
   GET  /api/internal/doctor/state                    state blob, open incidents (lease of the hourly run)
   GET  /api/internal/doctor/state?task=approvals     approved actions to execute (each handed out once)
   POST /api/internal/doctor/report                   {"run", "findings", "actions", "state"}
-  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys"}
+  POST /api/internal/doctor/approvals/<id>/done      {"ok", "result", "forbidden", "keys", "unknown", "log"}
+  POST /api/internal/doctor/host-access              {"results": {host: {ok, error}}} (hourly SSH probe)
   For the dashboard (X-Agents-Token, as above):
   GET  /api/doctor                                   last run, open + last-7-day incidents, pending approvals
   POST /api/doctor/approvals/<id>/approve|reject     {"operator", "hash"} (hash required to approve)
@@ -524,9 +527,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             tasks = s.rows("SELECT id,title,spec,status,state,attention,summary,step,updated FROM tasks WHERE status='running'")
             for t in tasks:
                 t["steps"] = s.rows("SELECT ts,actor,step,note FROM steplog WHERE task_id=? ORDER BY id DESC LIMIT 15", (t["id"],))
-            return self.send(200, {"now": time.time(), "tasks": tasks})
+            return self.send(200, {"now": time.time(), "tasks": tasks, "doctor": {"last_check": s.cfg("doctor_last_check")}})
         if method == "POST" and p == ["escalations"]:
             b = self.body()
+            if "doctor_stale" in b and "task_id" not in b:
+                # the doctor stopped finishing check runs: one escalation per stale episode (keyed by its last run)
+                last = b.get("doctor_stale") if isinstance(b.get("doctor_stale"), (int, float)) else None
+                with s.tx():
+                    if s.cfg("doctor_stale_escalated", "none") == last:
+                        return self.send(200, {"ok": True, "duplicate": True})
+                    s.set_cfg("doctor_stale_escalated", last)
+                s.post_event(f"slack:{DOCTOR_CHANNEL}:" if DOCTOR_CHANNEL else "dashboard", "watchdog", "escalation",
+                             f"watchdog: doctor looks stopped: {str(b.get('reason') or '')[:300]}")
+                return self.send(200, {"ok": True})
             tid = int(b.get("task_id") or 0)
             if not s.one("SELECT id FROM tasks WHERE id=?", (tid,)):
                 return self.send(400, {"error": "unknown task"})
@@ -590,6 +603,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, d.state_for_doctor(task="approvals" if q.get("task") == ["approvals"] else "check"))
         if method == "POST" and p == ["report"]:
             return self.send(200, d.report(self.body()))
+        if method == "POST" and p == ["host-access"]:
+            code, out = d.host_access(self.body())
+            return self.send(code, out)
         if method == "POST" and len(p) == 3 and p[0] == "approvals" and _id(p[1]) is not None and p[2] == "done":
             code, out = d.approval_done(int(p[1]), self.body())
             return self.send(code, out)

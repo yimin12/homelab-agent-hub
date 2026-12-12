@@ -122,7 +122,7 @@ def gather(kube, f):
 
 def prompt(f, logs, events):
     t = f["target"]
-    allowed = ", ".join(f"{k}{list(pb.ARGS[k])}" for k in pb.TYPES)
+    allowed = ", ".join(f"{k}{list(pb.ARGS[k])}" for k in pb.KUBE_TYPES)
     ev = untrusted([{"sender": "cluster", "thread": "status", "text": json.dumps(scrub_obj(f.get("evidence") or {}), ensure_ascii=False)}])
     lg = untrusted([{**m, "text": scrub(m["text"])} for m in logs]) if logs else "(none)"
     es = untrusted([{"sender": "cluster", "thread": "events", "text": scrub("\n".join(events))}]) if events else "(none)"
@@ -158,7 +158,7 @@ def validate(answer, f):
     actions, dropped = [], []
     for a in answer.get("actions") or [] if isinstance(answer.get("actions"), list) else []:
         n = pb.normalize(a)
-        if n is None or pb.target(n) not in chain:
+        if n is None or pb.is_host(n) or pb.target(n) not in chain:
             dropped.append(str(a)[:200])
             continue
         if n not in actions:

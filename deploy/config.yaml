@@ -28,6 +28,15 @@ data:
 # (elsewhere a rerun/cleanup is handed to a person). rerun_cronjobs: the only CronJobs it may rerun (the admission
 # policy enforces the same list: change both together). probes: HTTP status checks (no DNS probes: the ambient
 # mesh captures port 53, so a probe from the pod would not test AdGuard).
+# Hosts (phase 2, agents/doctor_hosts.py; the hub reads this file too, for the same allowlists):
+#   hosts          name -> {ip, user}: where the approvals task sshes to (forced command doctor-hostaction)
+#   host_guests    guest IP -> {host, vmid, kind: qemu|lxc, name, needs: [names or IPs it depends on]}:
+#                  a down target with this IP gets a pve_guest_start proposal
+#   lima_nodes     k3s node -> {host, instance}: a NotReady node >= 10 min gets a lima_restart proposal
+#   host_services  host -> [systemd units] host_service_restart may restart
+#   host_fs_jobs   Prometheus jobs (regex) the hosts check reads; *-roaming jobs never produce findings
+# host_guests, lima_nodes and host_services stay empty until filled from the live hosts (each entry must
+# also be in that host's /etc/doctor-hostaction.conf: homelab scripts/setup_doctor_hostaction.py).
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: doctor-config}
@@ -47,5 +56,14 @@ data:
           {"url": "https://home.dev.example.com/healthz", "expect": 200},
           {"url": "https://git.dev.example.com/api/healthz", "expect": 200}
         ]
-      }
+      },
+      "hosts": {
+        "pve01": {"ip": "192.168.10.20", "user": "doctor"},
+        "pve02": {"ip": "192.168.10.21", "user": "doctor"},
+        "macmini": {"ip": "192.168.10.23", "user": "user"}
+      },
+      "host_guests": {},
+      "lima_nodes": {},
+      "host_services": {},
+      "host_fs_jobs": "pve-hosts|host-node|host-node-auth"
     }

@@ -15,6 +15,11 @@ the thread says so. Approval statuses: pending -> approved -> dispatched -> done
 rejected, expired, obsolete (the incident resolved). An action is asked about again only when no approval of
 it is still pending, approved or dispatched.
 
+Host actions (agents/doctor_hosts.py) are checked here against doctor-config's allowlists (the ConfigMap is
+mounted into the hub too) when they are asked about, approved and handed out; at most one per host is handed
+out per approvals run. Once an hour the approvals run is told to probe SSH access to the hosts
+(POST /api/internal/doctor/host-access); the check run gets the results for its hosts check.
+
 Slack (#agents): one thread per incident: when it opens (what, where, diagnosis or why none, what was done),
 after each action, when approval is needed, when resolved. Never raw logs; healthy runs post nothing."""
 import hashlib
@@ -23,6 +28,8 @@ import os
 import re
 import time
 
+from . import doctor_checks as checks
+from . import doctor_hosts as hosts
 from . import doctor_playbook as pb
 
 NS = os.environ.get("AGENTS_NAMESPACE", "agents")
@@ -44,6 +51,7 @@ OPEN_APPROVAL = ("pending", "approved", "dispatched")
 PRODUCED_BY = {"restarts": "pods", "stale_jobs": "cronjobs"}
 MAX_ATTEMPTS = 48  # Slack retries, backoff capped at 30 min: about a day before a notice counts as failed
 STATUSES = ("open", "fixing", "awaiting_approval", "needs_human", "resolved")
+HOST_PROBE_EVERY = 3600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS doctor_incidents(id INTEGER PRIMARY KEY, fp TEXT, check_name TEXT, severity TEXT, ns TEXT,
@@ -99,8 +107,11 @@ def _j(s, default):
 
 
 class Doctor:
-    def __init__(self, store, slack=None, allowed=None, channel="", log=print):
+    def __init__(self, store, slack=None, allowed=None, channel="", log=print, cfg=None):
         self.store, self.slack, self.allowed, self.channel, self.log = store, slack, allowed, channel, log
+        # doctor-config (deploy/hub.yaml mounts it): the allowlists of the host actions. Unreadable = no
+        # host action is ever asked about, approved or handed out.
+        self.cfg = cfg if cfg is not None else checks.load_config()
         store.c.executescript(SCHEMA)
         cols = {r[1] for r in store.c.execute("PRAGMA table_info(doctor_approvals)")}
         if "keys" not in cols:  # databases from before the column
@@ -122,6 +133,10 @@ class Doctor:
         cur = _j(inc[col], [])
         self.store.x(f"UPDATE doctor_incidents SET {col}=? WHERE id=?", (json.dumps((cur + items)[-30:], ensure_ascii=False), iid))
 
+    def host_refused(self, a):
+        """None for a kube action or an allowlisted host action, else why the hub refuses it."""
+        return hosts.allowed(a, self.cfg) if pb.is_host(a) else None
+
     # --- doctor API ------------------------------------------------------------------------------------
     def state_for_doctor(self, now=None, task="check"):
         """check: the hourly run (holds a lease; gets the state and the open incidents). approvals: the
@@ -131,19 +146,56 @@ class Doctor:
             self.expire(now)
             self.reconcile(now)
             if task == "approvals":
-                approved = self.store.rows("SELECT a.id, a.action, i.fp FROM doctor_approvals a JOIN doctor_incidents i ON "
-                                           "i.id=a.incident_id WHERE a.status='approved' ORDER BY a.decided_ts LIMIT ?", (pb.PER_RUN,))
-                for a in approved:
+                approved, busy_hosts = [], set()
+                for a in self.store.rows("SELECT a.id, a.action, a.incident_id, i.fp FROM doctor_approvals a JOIN doctor_incidents i ON "
+                                         "i.id=a.incident_id WHERE a.status='approved' ORDER BY a.decided_ts"):
+                    if len(approved) >= pb.PER_RUN:
+                        break
+                    act = _j(a["action"], {})
+                    n = pb.normalize(act)
+                    if n and pb.is_host(n):
+                        why = self.host_refused(n)
+                        if why:  # the allowlist changed since it was approved
+                            self.store.x("UPDATE doctor_approvals SET status='failed', done_ts=?, ok=0, result=? WHERE id=?",
+                                         (now, f"hub 没有交出去：{why}"[:300], a["id"]))
+                            self.say(a["incident_id"], f"⛔ `{esc(pb.label(n))}`：hub 没有交出去：{esc(why)}")
+                            continue
+                        if n["args"]["host"] in busy_hosts:
+                            continue  # one host action per host per run: the next run takes it
+                        busy_hosts.add(n["args"]["host"])
                     self.store.x("UPDATE doctor_approvals SET status='dispatched', dispatched=? WHERE id=?", (now, a["id"]))
-                    a["action"] = _j(a["action"], {})
-                return {"approved": approved, "now": now}
+                    approved.append({"id": a["id"], "action": act, "fp": a["fp"]})
+                out = {"approved": approved, "now": now}
+                last = self.store.cfg("doctor_host_probe_ts", 0) or 0
+                if self.cfg.get("hosts") and now - last >= HOST_PROBE_EVERY:
+                    self.store.set_cfg("doctor_host_probe_ts", now)
+                    if not self.store.cfg("doctor_host_probe_first"):
+                        self.store.set_cfg("doctor_host_probe_first", now)
+                    out["probe_hosts"] = True
+                return out
             lease = self.store.cfg("doctor_lease", 0) or 0
             if lease > now:
                 return {"busy": True}
             self.store.set_cfg("doctor_lease", now + LEASE)
             incs = {r["fp"]: {"id": r["id"], "status": r["status"], "muted_until": r["muted_until"] or 0}
                     for r in self.store.rows("SELECT id, fp, status, muted_until FROM doctor_incidents WHERE status!='resolved'")}
-            return {"state": self.store.cfg("doctor_state", {}), "incidents": incs, "now": now}
+            return {"state": self.store.cfg("doctor_state", {}), "incidents": incs, "now": now,
+                    "host_access": self.store.cfg("doctor_host_access", {}) or {},
+                    "host_probe_first": self.store.cfg("doctor_host_probe_first")}
+
+    def host_access(self, body, now=None):
+        """The approvals task's probe results {host: {ok, error}}; only hosts of doctor-config are kept."""
+        now = now or time.time()
+        res = body.get("results") if isinstance(body.get("results"), dict) else {}
+        known = self.cfg.get("hosts") if isinstance(self.cfg.get("hosts"), dict) else {}
+        with self.store.tx():
+            cur = self.store.cfg("doctor_host_access", {}) or {}
+            cur = {k: v for k, v in cur.items() if k in known}
+            for h, r in res.items():
+                if h in known and isinstance(r, dict):
+                    cur[h] = {"ts": now, "ok": r.get("ok") is True, "error": str(r.get("error") or "")[:200]}
+            self.store.set_cfg("doctor_host_access", cur)
+        return 200, {"ok": True, "hosts": len(cur)}
 
     def expire(self, now):
         for a in self.store.rows("SELECT id, incident_id FROM doctor_approvals WHERE status='pending' AND expires<=?", (now,)):
@@ -203,6 +255,8 @@ class Doctor:
                         self.say(inc["id"], f"✅ 已恢复：连续 {n} 次巡检都正常。{esc(inc['summary'])}")
                 else:
                     self.store.x("UPDATE doctor_incidents SET clean_runs=? WHERE id=?", (n, inc["id"]))
+            if isinstance(run.get("checks"), dict) and run["checks"]:  # a run that really checked (the watchdog reads it)
+                self.store.set_cfg("doctor_last_check", now)
             self.store.set_cfg("doctor_last_run", {**run, "received": now,
                                                    "open": self.store.one("SELECT COUNT(*) n FROM doctor_incidents WHERE status!='resolved'")["n"]})
             if isinstance(body.get("state"), dict):
@@ -309,6 +363,10 @@ class Doctor:
             a = pb.normalize(raw)
             if a is None:
                 continue
+            why = self.host_refused(a)
+            if why:
+                self.log(f"doctor: proposal {pb.label(a)} refused: {why}")
+                continue
             h = action_hash(a)
             if self.store.one(f"SELECT id FROM doctor_approvals WHERE incident_id=? AND hash=? AND status IN ({','.join('?' * len(OPEN_APPROVAL))})",
                               (iid, h, *OPEN_APPROVAL)):
@@ -369,6 +427,10 @@ class Doctor:
             inc = self.incident(a["incident_id"])
             if not inc or inc["status"] == "resolved":
                 return 409, {"ok": False, "error": "这个问题已经恢复了"}
+            act = pb.normalize(_j(a["action"], {}))
+            why = self.host_refused(act) if act else None
+            if verdict == "approve" and (act is None or why):
+                return 409, {"ok": False, "error": f"这个动作不在允许的名单里：{why or '格式不对'}"}
             status = "approved" if verdict == "approve" else "rejected"
             self.store.x("UPDATE doctor_approvals SET status=?, decided_by=?, decided_ts=?, via=? WHERE id=? AND status='pending'",
                          (status, str(operator)[:64], now, via, aid))
@@ -387,15 +449,20 @@ class Doctor:
             if not a or a["status"] not in ("dispatched", "unknown"):
                 return 409, {"ok": False, "error": "not dispatched"}
             ok = body.get("ok") is True
+            unknown = not ok and body.get("unknown") is True  # a host action that timed out: it may have run
             result = str(body.get("result") or "")[:300]
             self.store.x("UPDATE doctor_approvals SET status=?, done_ts=?, ok=?, result=? WHERE id=?",
-                         ("done" if ok else "failed", now, int(ok), result, aid))
+                         ("done" if ok else "unknown" if unknown else "failed", now, int(ok), result, aid))
             act = _j(a["action"], {})
-            if ok and pb.normalize(act):  # the hourly run must not act on the same target (or its owner) within 6 h
+            if (ok or unknown) and pb.normalize(act):  # the hourly run must not act on the same target (or its owner) within 6 h
                 extra = body.get("keys") if isinstance(body.get("keys"), list) else []
                 self._acted(self._keys(a, extra[:4]), now)
             d = {"action": act, "ok": ok, "result": result, "forbidden": body.get("forbidden") is True, "ts": now, "approval_id": aid}
+            if unknown:
+                d["unknown"] = True
             self._push(a["incident_id"], "actions", [self._action_entry(d, now)])
+            if body.get("log") and pb.normalize(act):  # host output (scrubbed by the doctor): the incident log, never Slack
+                self._push(a["incident_id"], "logs", [{"ts": now, "action": pb.label(pb.normalize(act)), "log": str(body["log"])[-20000:]}])
             if body.get("forbidden") is True:
                 self.store.x("UPDATE doctor_incidents SET status='needs_human' WHERE id=? AND status!='resolved'", (a["incident_id"],))
             elif ok:
