@@ -28,6 +28,18 @@ data:
 # (elsewhere a rerun/cleanup is handed to a person). rerun_cronjobs: the only CronJobs it may rerun (the admission
 # policy enforces the same list: change both together). probes: HTTP status checks (no DNS probes: the ambient
 # mesh captures port 53, so a probe from the pod would not test AdGuard).
+# Hosts (phase 2, agents/doctor_hosts.py; the hub reads this file too, for the same allowlists):
+#   hosts          name -> {ip, user}: where the approvals task sshes to (forced command doctor-hostaction)
+#   host_guests    guest IP -> {host, vmid, kind: qemu|lxc, name, needs: [names or IPs it depends on]}:
+#                  a down target with this IP gets a pve_guest_start proposal
+#   lima_nodes     k3s node -> {host, instance, vm_ip}: a NotReady node >= 10 min gets a lima_restart proposal
+#   host_services  host -> [systemd units] host_service_restart may restart
+#   host_fs_jobs   Prometheus jobs (regex) the hosts check reads; *-roaming jobs never produce findings
+#   heartbeat_check  false = do not check the pve02 heartbeat (after homelab setup_heartbeat.py --remove)
+# host_guests, lima_nodes and host_services: filled 2026-12-12 from the live hosts (k8s01 100, k8s02 101 and
+# TrueNAS 104 stay out). Keep them equal to homelab hosts/doctor-hostaction/allowlist.json, which each host's
+# /etc/doctor-hostaction.conf is made from (homelab scripts/setup_doctor_hostaction.py; its tests compare both).
+# The hub re-reads this file when it changes (no restart); a file that does not parse turns host actions off.
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: doctor-config}
@@ -47,5 +59,27 @@ data:
           {"url": "https://home.dev.example.com/healthz", "expect": 200},
           {"url": "https://git.dev.example.com/api/healthz", "expect": 200}
         ]
-      }
+      },
+      "hosts": {
+        "pve01": {"ip": "192.168.10.20", "user": "doctor"},
+        "pve02": {"ip": "192.168.10.21", "user": "doctor"},
+        "macmini": {"ip": "192.168.10.23", "user": "user"}
+      },
+      "host_guests": {
+        "192.168.10.56": {"host": "pve01", "vmid": 102, "kind": "lxc", "name": "uptime-kuma"},
+        "192.168.10.57": {"host": "pve01", "vmid": 103, "kind": "lxc", "name": "glances"},
+        "192.168.10.59": {"host": "pve01", "vmid": 105, "kind": "lxc", "name": "pbs"},
+        "192.168.10.60": {"host": "pve01", "vmid": 106, "kind": "qemu", "name": "media01", "needs": ["truenas", "192.168.10.58"]},
+        "192.168.10.62": {"host": "pve01", "vmid": 108, "kind": "lxc", "name": "scrutiny"},
+        "192.168.10.63": {"host": "pve01", "vmid": 107, "kind": "qemu", "name": "orca01"},
+        "192.168.10.64": {"host": "pve02", "vmid": 109, "kind": "qemu", "name": "orca02"}
+      },
+      "lima_nodes": {
+        "k8s03macmini": {"host": "macmini", "instance": "k8s03macmini", "vm_ip": "192.168.10.32"}
+      },
+      "host_services": {
+        "pve01": ["prometheus-node-exporter.service", "prometheus-process-exporter.service"],
+        "pve02": ["prometheus-node-exporter.service", "prometheus-process-exporter.service"]
+      },
+      "host_fs_jobs": "pve-hosts|host-node|host-node-auth"
     }

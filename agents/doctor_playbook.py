@@ -21,17 +21,23 @@ The cluster writes this code makes (match RBAC to these, nothing more):
   DELETE /api/v1/namespaces/<ns>/pods/<pod>                   (restart_pod)
   POST   /apis/batch/v1/namespaces/<ns>/jobs                  (rerun_cronjob)
   DELETE /apis/batch/v1/namespaces/<ns>/jobs/<job>            (delete_failed_job)
-  POST   /apis/batch/v1/namespaces/agents/jobs?dryRun=All     (the admission canary, agents/doctor.py: never stored)"""
+  POST   /apis/batch/v1/namespaces/agents/jobs?dryRun=All     (the admission canary, agents/doctor.py: never stored)
+
+Host actions (agents/doctor_hosts.py: pve_guest_start, lima_restart, host_service_restart) are always tier 2,
+only on doctor-config's allowlists, and run only by the approvals task (task "approvals"), at most one per
+host per run; lima_restart re-reads its node first and does nothing when it is Ready again."""
 import re
 import time
 
 from . import doctor_checks as checks
+from . import doctor_hosts as hosts
 from .kube import KubeError, name_of, ns_of
 
-TYPES = ("restart_pod", "rerun_cronjob", "delete_failed_job")
-ARGS = {"restart_pod": ("ns", "pod"), "rerun_cronjob": ("ns", "name"), "delete_failed_job": ("ns", "job")}
-KIND = {"restart_pod": "Pod", "rerun_cronjob": "CronJob", "delete_failed_job": "Job"}
-TARGET_ARG = {"restart_pod": "pod", "rerun_cronjob": "name", "delete_failed_job": "job"}
+KUBE_TYPES = ("restart_pod", "rerun_cronjob", "delete_failed_job")
+TYPES = KUBE_TYPES + hosts.TYPES
+ARGS = {"restart_pod": ("ns", "pod"), "rerun_cronjob": ("ns", "name"), "delete_failed_job": ("ns", "job"), **hosts.ARGS}
+KIND = {"restart_pod": "Pod", "rerun_cronjob": "CronJob", "delete_failed_job": "Job", **hosts.KIND}
+TARGET_ARG = {"restart_pod": "pod", "rerun_cronjob": "name", "delete_failed_job": "job", **hosts.TARGET_ARG}
 DNS = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 PER_TARGET = 6 * 3600
 PER_RUN = 3
@@ -71,14 +77,23 @@ def normalize(a):
         return None
     want = ARGS[a["type"]]
     args = a["args"]
-    if set(args) != set(want) or not all(isinstance(args[k], str) and DNS.match(args[k]) and len(args[k]) <= 253 for k in want):
+    if set(args) != set(want):
+        return None
+    if a["type"] in hosts.TYPES:
+        if not hosts.valid_args(a["type"], args):
+            return None
+    elif not all(isinstance(args[k], str) and DNS.match(args[k]) and len(args[k]) <= 253 for k in want):
         return None
     return {"type": a["type"], "args": {k: args[k] for k in want}}
 
 
+def is_host(a):
+    return isinstance(a, dict) and a.get("type") in hosts.TYPES
+
+
 def target(a):
-    """(ns, kind, name) the action acts on."""
-    return a["args"]["ns"], KIND[a["type"]], a["args"][TARGET_ARG[a["type"]]]
+    """(ns, kind, name) the action acts on; for a host action ns is the host."""
+    return a["args"]["host" if is_host(a) else "ns"], KIND[a["type"]], a["args"][TARGET_ARG[a["type"]]]
 
 
 def target_key(a):
@@ -104,6 +119,9 @@ class Playbook:
         self.job_ns = set(cfg.get("job_namespaces") or [])
         self.rerun_ok = set(cfg.get("rerun_cronjobs") or [])
         self.writes_off = None  # reason, when the admission canary failed: no writes this run
+        self.task = "check"  # agents/doctor.py sets "approvals" in the approvals task: only it runs host actions
+        self.ssh = None  # tests: a fake subprocess.run for host actions
+        self.hosts_done = set()  # hosts that had an action this run (at most one each)
         self._pods, self._owners = {}, {}
 
     def _pod(self, ns, name):
@@ -154,6 +172,9 @@ class Playbook:
     # --- tiers -----------------------------------------------------------------------------------------
     def classify(self, a):
         """-> ("tier1" | "tier2" | "never" | "no_permission", reason)."""
+        if is_host(a):  # never tier 1
+            why = hosts.allowed(a, self.cfg)
+            return ("never", why) if why else ("tier2", "主机动作都要先批准")
         ns, kind, name = target(a)
         if a["type"] in ("rerun_cronjob", "delete_failed_job"):
             if ns not in self.job_ns:
@@ -197,6 +218,8 @@ class Playbook:
             return {**out, "forbidden": tier == "no_permission", "skipped": tier == "never", "result": why}
         if tier == "tier2" and not approved:
             return {**out, "skipped": True, "result": f"需要先批准，没有执行：{why}"}
+        if is_host(a):
+            return self._run_host(a, out)
         if self.budget() <= 0:
             return {**out, "skipped": True, "result": f"本轮已经执行了 {PER_RUN} 个动作，留到下一轮"}
         if not approved and not self.rate_ok(a):
@@ -219,6 +242,33 @@ class Playbook:
             if e.code == 404:
                 return {**out, "skipped": True, "result": "目标已经不在了"}
             return {**out, "result": f"失败：{str(e)[:200]}"}
+
+    def _run_host(self, a, out):
+        """An approved host action, in the approvals task only (allowlist checked by classify())."""
+        host = a["args"]["host"]
+        if self.task != "approvals":
+            return {**out, "skipped": True, "result": "主机动作只由 doctor-approvals 执行，巡检任务不执行"}
+        if not hosts.installed():
+            return {**out, "result": hosts.NOT_INSTALLED}
+        if host in self.hosts_done:
+            return {**out, "skipped": True, "result": f"本轮 {host} 已经执行过一个主机动作，下一轮再做"}
+        if self.budget() <= 0:
+            return {**out, "skipped": True, "result": f"本轮已经执行了 {PER_RUN} 个动作，留到下一轮"}
+        if a["type"] == "lima_restart":  # the re-check: a node that is Ready again needs nothing
+            node = hosts.lima_node(self.cfg, host, a["args"]["instance"])
+            try:
+                n = self.kube.get(f"/api/v1/nodes/{node}")
+            except KubeError as e:
+                return {**out, "result": f"读不到节点 {node}（{e.code}），没有执行"}
+            if (checks.cond(n, "Ready") or {}).get("status") == "True":
+                return {**out, "skipped": True, "result": "节点已恢复，未执行"}
+        self.hosts_done.add(host)
+        self.done += 1
+        keys = self.keys(a)
+        for k in keys:
+            self.state.setdefault("acted", {})[k] = int(self.now)
+        res = hosts.execute(a, self.cfg, **({"runner": self.ssh} if self.ssh else {}))
+        return {**out, **res, "keys": keys}
 
     def prune(self):
         self.state["acted"] = {k: v for k, v in (self.state.get("acted") or {}).items() if self.now - v < PER_TARGET}

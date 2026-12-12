@@ -1,7 +1,11 @@
 """Watchdog (D10): runs outside the hub as a CronJob every 15 minutes. For every running task a light
 model reads the recent step log and judges ok / stuck / drift / error. Anything but ok is posted back as
 an escalation event; the Router decides whether a person needs to hear about it. Report only: the
-watchdog never stops or restarts workers in phase 1."""
+watchdog never stops or restarts workers in phase 1.
+
+It also watches the homelab doctor from the outside: when the doctor's last finished check run (the hub's
+overview, doctor.last_check) is older than DOCTOR_STALE, it escalates once per stale episode (the hub
+de-duplicates). Report only, as for tasks."""
 import json
 import os
 import sys
@@ -38,6 +42,26 @@ def prompt(task, now):
             'Return JSON: {"verdict": "ok|stuck|drift|error", "reason": "<=25 words"}')
 
 
+DOCTOR_STALE = 150 * 60  # the doctor runs hourly: two missed runs and some slack
+
+
+def doctor_stale(ov, now=None):
+    """The reason to report a stopped doctor, or None. Hubs without the field (older versions): None. Right
+    after a rollout the hub has no doctor_last_check yet: then the time the hub last received any doctor report
+    (last_run) is used, and with neither the state is unknown, not an alert."""
+    if not isinstance(ov.get("doctor"), dict):
+        return None
+    now = now if now is not None else ov.get("now") or time.time()
+    last = ov["doctor"].get("last_check")
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        last = ov["doctor"].get("last_run")
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        return None
+    if now - last > DOCTOR_STALE:
+        return f"doctor 上次完成巡检是 {int((now - last) // 60)} 分钟前（超过 {DOCTOR_STALE // 60} 分钟）"
+    return None
+
+
 VERDICTS = ("ok", "stuck", "drift", "error")
 # The verdict is a fixed-label classification, so it goes to the local model first (user rule
 # 2026-12-09: simple requests run locally); Claude haiku is the fallback.
@@ -65,6 +89,13 @@ def judge(task, now, llm=call, local_llm=local):
 
 def main():
     ov = hub("GET", "/api/internal/overview")
+    # the doctor first: a model failure below must not hide it
+    why = doctor_stale(ov)
+    if why:
+        print("watchdog:", why)
+        d = ov.get("doctor") or {}
+        last = d.get("last_check") if isinstance(d.get("last_check"), (int, float)) else d.get("last_run")
+        hub("POST", "/api/internal/escalations", {"doctor_stale": last, "reason": why})
     flagged = 0
     for t in ov["tasks"]:
         try:
