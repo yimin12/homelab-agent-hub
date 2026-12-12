@@ -7,4 +7,4 @@ resources: [config.yaml, hub.yaml, watchdog.yaml, doctor.yaml]
 images:
   - name: ghcr.io/yimin12/homelab-agents
     newName: git.dev.example.com/yimin12/homelab-agents
-    newTag: sha-9d1a86ff26494ada75c80f205e101290de25e9ff
+    newTag: sha-4d453607c4c5566d4074915e303b6760985d1a9b
