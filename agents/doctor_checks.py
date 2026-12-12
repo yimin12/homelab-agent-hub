@@ -724,7 +724,10 @@ def check_hosts(c):
         out.append(finding("hosts", "critical", "", "Host", host, f"主机 {host}（{job}）10 分钟没有被 Prometheus 抓到{extra}",
                            {"instance": inst, "job": job, "guest": g if isinstance(g, dict) else None},
                            key=f"down:{job}:{inst}", fix=fix, manual=manual))
-    # the heartbeat on pve02 (homelab hosts/pve02/heartbeat): node-exporter textfile metric
+    # the heartbeat on pve02 (homelab hosts/pve02/heartbeat): node-exporter textfile metric. heartbeat_check
+    # false in doctor-config turns this part off (after homelab scripts/setup_heartbeat.py --remove)
+    if c.cfg.get("heartbeat_check") is False:
+        return out
     hb = q("time() - homelab_heartbeat_last_run_timestamp_seconds")
     hb_inst = str(c.cfg.get("heartbeat_instance") or "pve02")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", hb_inst):

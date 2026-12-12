@@ -156,6 +156,8 @@ class HostsCheck(PromPatch):
         self.assertEqual(out2[0]["fp"], out[0]["fp"])  # one incident whichever way it stopped
         self.prom(heartbeat=None, pve02_up=False)  # pve02 itself is off: its target-down says so, not this
         self.assertEqual(self.run_check(), [])
+        self.prom(heartbeat=None, pve02_up=True)
+        self.assertEqual(checks.check_hosts(self.ctx(cfg={**CFG, "heartbeat_check": False}, access=OK_ACCESS)), [])  # rolled back
 
     def test_host_access_stale_failed_and_never(self):
         self.prom(heartbeat=60)

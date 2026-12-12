@@ -35,6 +35,7 @@ data:
 #   lima_nodes     k3s node -> {host, instance}: a NotReady node >= 10 min gets a lima_restart proposal
 #   host_services  host -> [systemd units] host_service_restart may restart
 #   host_fs_jobs   Prometheus jobs (regex) the hosts check reads; *-roaming jobs never produce findings
+#   heartbeat_check  false = do not check the pve02 heartbeat (after homelab setup_heartbeat.py --remove)
 # host_guests, lima_nodes and host_services stay empty until filled from the live hosts (each entry must
 # also be in that host's /etc/doctor-hostaction.conf: homelab scripts/setup_doctor_hostaction.py).
 apiVersion: v1
